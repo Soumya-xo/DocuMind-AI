@@ -7,9 +7,11 @@
 // Run: npm test   (from Backend/)
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { fileURLToPath } from "url";
 import mongoose from "mongoose";
 import { MongoMemoryServer } from "mongodb-memory-server";
 import { Embeddings } from "@langchain/core/embeddings";
@@ -723,7 +725,13 @@ test("14. two concurrent attempts on the same document: exactly one embeds, the 
 
   assert.equal(winners.length, 1);
   assert.equal(losers.length, 1);
-  assert.equal(losers[0].skipped, "in-progress");
+  // "in-progress" if the loser checked while the winner was still
+  // embedding, "already-ready" if the winner had already committed —
+  // both correct; which one depends only on timing.
+  assert.ok(
+    ["in-progress", "already-ready"].includes(losers[0].skipped),
+    `unexpected skip reason: ${losers[0].skipped}`,
+  );
   assert.equal(calls.length, 1, "only the winner called the embedding API");
 
   const { pdf: saved, rows } = await savedState(pdf._id);
@@ -754,4 +762,125 @@ test("14b. two concurrent migration runs embed each document once", async () => 
     assert.equal(rows.length, pdf.embedding.chunkCount);
     assert.ok(rows.every((r) => r.attemptId === pdf.embedding.attemptId));
   }
+});
+
+// ── Dry run is strictly read-only (runs the real CLI) ─────────────────────
+
+// The COMPLETE definition of an index, exactly as the server reports it —
+// name, key, version (v) and every option (unique, sparse,
+// partialFilterExpression, collation, expireAfterSeconds, …) — in a
+// deterministic form: top-level fields in sorted order. The key spec is
+// kept as an ordered list of [field, direction] pairs, because in a
+// compound index the field order IS part of the definition. No field is
+// dropped: none of them changes between reads of an unchanged index (the
+// legacy `ns` field some older servers add is fixed per collection too).
+const canonicalIndex = (index) => {
+  const { key, ...rest } = index;
+  const fields = Object.entries(rest).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([["key", Object.entries(key)], ...fields]);
+};
+
+// Everything in a database, for a before/after comparison: collection
+// names, each collection's complete index definitions (ordered by index
+// name, which is unique per collection), and every document.
+const snapshotDatabase = async (db) => {
+  const snapshot = {};
+  const names = (await db.listCollections().toArray()).map((c) => c.name).sort();
+
+  for (const name of names) {
+    const collection = db.collection(name);
+    const indexes = (await collection.indexes()).sort((a, b) => a.name.localeCompare(b.name));
+    snapshot[name] = {
+      indexes: indexes.map(canonicalIndex),
+      documents: JSON.stringify(await collection.find({}).sort({ _id: 1 }).toArray()),
+    };
+  }
+
+  return snapshot;
+};
+
+const runCli = (args, env, cwd) =>
+  new Promise((resolve) => {
+    execFile(process.execPath, [MIGRATION_SCRIPT, ...args], { env, cwd }, (error, stdout, stderr) =>
+      resolve({ code: error ? error.code ?? 1 : 0, stdout, stderr }),
+    );
+  });
+
+const MIGRATION_SCRIPT = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "../scripts/migrateEmbeddings.js",
+);
+
+test("15. --dry-run creates no collections or indexes, changes no data, and makes no embedding calls", async () => {
+  // A database the new code has never connected to: it has documents
+  // (from the old code) but no `chunks` collection — like production
+  // before this change is deployed. Seeded with the raw driver so Mongoose
+  // doesn't create anything itself.
+  const dbName = `dryrun_${Date.now()}`;
+  const db = mongoose.connection.getClient().db(dbName);
+  await db.collection("pdfs").insertOne({
+    userId: new mongoose.Types.ObjectId(),
+    fileName: "old.pdf",
+    originalName: "old.pdf",
+    filePath: "/nonexistent/old.pdf",
+    extractedText: pageText("old"),
+    pages: [{ pageNumber: 1, text: pageText("old") }],
+    pageCount: 1,
+    uploadedAt: new Date(),
+  });
+
+  const before = await snapshotDatabase(db);
+  assert.deepEqual(Object.keys(before), ["pdfs"]);
+
+  // Isolated child process: an empty working directory (so no .env file is
+  // loaded) and a minimal environment. Gemini is the active provider but
+  // has NO key, so any attempt to embed would throw and fail the run.
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "documind-dryrun-"));
+  const { code, stdout, stderr } = await runCli(["--dry-run"], {
+    PATH: process.env.PATH,
+    MONGODB_URI: mongod.getUri(dbName),
+    AI_EMBEDDING_PROVIDER: "gemini",
+    GEMINI_API_KEY: "",
+    GROQ_API_KEY: "",
+    VECTORSTORE_DIR: path.join(cwd, "vectorstore"),
+  }, cwd);
+  fs.rmSync(cwd, { recursive: true, force: true });
+
+  assert.equal(code, 0, `dry run failed: ${stderr}`);
+  assert.match(stdout, /Embedding signature: gemini\/gemini-embedding-001\. 1 document\(s\) need embedding/);
+  assert.match(stdout, /Dry run: no embedding calls made, nothing written\./);
+
+  const after = await snapshotDatabase(db);
+  assert.deepEqual(after, before, "database unchanged: no new collections, indexes or data");
+  assert.ok(!("chunks" in after), "no chunks collection created");
+
+  await db.dropDatabase();
+});
+
+test("15b. the database snapshot detects index changes beyond the key pattern", async () => {
+  // Guards test 15's comparison itself: changes that keep the same key
+  // pattern (name, options, compound field order) must all be visible.
+  const db = mongoose.connection.getClient().db(`snapshot_${Date.now()}`);
+  const items = db.collection("items");
+  await items.insertOne({ a: 1, b: 1 });
+
+  const variants = [
+    [{ a: 1, b: 1 }, { name: "ab" }],
+    [{ a: 1, b: 1 }, { name: "renamed" }], // same key, different name
+    [{ a: 1, b: 1 }, { name: "ab", unique: true }], // same key and name, new option
+    [{ a: 1, b: 1 }, { name: "ab", partialFilterExpression: { a: { $gt: 0 } } }],
+    [{ b: 1, a: 1 }, { name: "ab" }], // same fields, different compound order
+  ];
+
+  const snapshots = [];
+  for (const [key, options] of variants) {
+    await items.createIndex(key, options);
+    snapshots.push(JSON.stringify(await snapshotDatabase(db)));
+    assert.equal(snapshots.at(-1), JSON.stringify(await snapshotDatabase(db)), "deterministic");
+    await items.dropIndex(options.name);
+  }
+
+  assert.equal(new Set(snapshots).size, variants.length, "every variant snapshots differently");
+
+  await db.dropDatabase();
 });
