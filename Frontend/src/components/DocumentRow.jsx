@@ -19,6 +19,45 @@ const formatDate = (dateStr) => {
   }
 };
 
+// Whether the document's content is indexed for chat (embedding.status
+// from GET /api/pdf/list). Documents uploaded before statuses existed have
+// no status and show no badge.
+const EMBEDDING_STATUS_BADGES = {
+  ready: {
+    label: "Ready",
+    title: "Indexed: this document is searchable in chat.",
+    className:
+      "bg-emerald-50 text-emerald-700 border-emerald-200/70 dark:bg-emerald-500/10 dark:text-emerald-300 dark:border-emerald-500/20",
+  },
+  pending: {
+    label: "Indexing",
+    title: "Still being indexed: not searchable in chat yet.",
+    className:
+      "bg-amber-50 text-amber-700 border-amber-200/70 dark:bg-amber-500/10 dark:text-amber-300 dark:border-amber-500/20",
+  },
+  failed: {
+    label: "Failed",
+    title:
+      "Indexing failed: this document is not searchable in chat. Its text is saved and it can be indexed again later.",
+    className:
+      "bg-red-50 text-red-700 border-red-200/70 dark:bg-red-500/10 dark:text-red-300 dark:border-red-500/20",
+  },
+};
+
+const EmbeddingStatusBadge = ({ status }) => {
+  const badge = EMBEDDING_STATUS_BADGES[status];
+  if (!badge) return null;
+
+  return (
+    <span
+      className={`shrink-0 inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium leading-4 ${badge.className}`}
+      title={badge.title}
+    >
+      {badge.label}
+    </span>
+  );
+};
+
 const typeFromName = (name = "") => {
   const ext = name.split(".").pop()?.toUpperCase() || "";
   return ext || "FILE";
@@ -114,6 +153,8 @@ const DocumentRow = ({ pdf, onView, onDownload, onDelete, deletingId }) => {
         >
           {pdf.originalName}
         </p>
+
+        <EmbeddingStatusBadge status={pdf.embedding?.status} />
 
         {/* Wide rows only: metadata inline on line 1 */}
         <div className="document-row-inline items-center gap-3 text-xs text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">

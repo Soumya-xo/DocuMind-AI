@@ -39,7 +39,8 @@ const Settings = () => {
       const res = await reindexDocuments();
       setReindexMessage({
         type: "success",
-        text: `Re-indexed ${res.data.chunks} chunk(s) successfully.`,
+        text:
+          res.data.message || `Re-indexed ${res.data.chunks} chunk(s) successfully.`,
       });
     } catch (err) {
       setReindexMessage({

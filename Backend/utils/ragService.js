@@ -1,7 +1,11 @@
 import { FaissStore } from "@langchain/community/vectorstores/faiss";
+import { Document } from "@langchain/core/documents";
 import { RecursiveCharacterTextSplitter } from "langchain/text_splitter";
+import mongoose from "mongoose";
 import path from "path";
 import PDF from "../models/PDF.js";
+import Chunk, { encodeVector, decodeVector } from "../models/Chunk.js";
+import crypto from "crypto";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import { generateText, streamText } from "../services/aiProvider.js";
@@ -9,13 +13,18 @@ import {
   getActiveEmbeddingProviderName,
   getEmbeddings,
   getEmbeddingModelName,
+  getEmbeddingSignature,
+  NoEmbeddingCallsAllowed,
   OLLAMA_EMBEDDING_PROVIDER,
 } from "../services/embeddingProvider.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const VECTORSTORE_DIR = path.join(__dirname, "../vectorstore");
+// Overridable so the test suite can use a throwaway directory instead of
+// the real vectorstore/. Not part of the normal .env setup.
+const VECTORSTORE_DIR =
+  process.env.VECTORSTORE_DIR || path.join(__dirname, "../vectorstore");
 
 if (!fs.existsSync(VECTORSTORE_DIR)) {
   fs.mkdirSync(VECTORSTORE_DIR, { recursive: true });
@@ -59,7 +68,19 @@ const readStoreMetadata = (storePath) => {
   }
 };
 
-const writeStoreMetadata = (storePath, providerName) => {
+// `source` in a store's metadata marks an index built entirely from chunk
+// vectors saved in MongoDB (see buildFaissFromStoredChunksUnlocked). Such an
+// index can be compared against MongoDB and rebuilt from it for free.
+// Indexes without it are LEGACY: built by embedding text directly, before
+// vectors were persisted, so they may hold documents MongoDB has no vectors
+// for yet — those are never replaced while still healthy (see
+// rebuildFromStoredChunksUnlocked).
+const STORE_SOURCE_STORED_EMBEDDINGS = "mongo-embeddings";
+
+// `extra` may carry { source, embeddingDimensions, chunkCount }. Undefined
+// values are dropped by JSON.stringify, so passing through an existing
+// store's (absent) source keeps a legacy store marked as legacy.
+const writeStoreMetadata = (storePath, providerName, extra = {}) => {
   const metaPath = path.join(storePath, METADATA_FILENAME);
 
   fs.writeFileSync(
@@ -68,6 +89,7 @@ const writeStoreMetadata = (storePath, providerName) => {
       {
         embeddingProvider: providerName,
         embeddingModel: getEmbeddingModelName(providerName),
+        ...extra,
         updatedAt: new Date().toISOString(),
       },
       null,
@@ -76,11 +98,12 @@ const writeStoreMetadata = (storePath, providerName) => {
   );
 };
 
-// Refuses to load a store whose recorded provider doesn't match the one
-// about to query/rebuild it. This is the hard safety net against ever
-// loading a Gemini index with Nomic embeddings (or vice versa) — mismatched
-// dimensionality would throw deep inside FAISS at best, or silently return
-// garbage nearest-neighbors at worst.
+// Refuses to load a store whose recorded provider or model doesn't match
+// the one about to query/rebuild it. This is the hard safety net against
+// ever loading a Gemini index with Nomic embeddings (or vice versa, or two
+// different models of one provider) — mismatched dimensionality would
+// throw deep inside FAISS at best, or silently return garbage
+// nearest-neighbors at worst. Returns the store's metadata (null if none).
 const assertStoreProviderMatches = (storePath, providerName) => {
   const meta = readStoreMetadata(storePath);
 
@@ -93,6 +116,18 @@ const assertStoreProviderMatches = (storePath, providerName) => {
         `or re-index this user's documents under the new provider.`,
     );
   }
+
+  const activeModel = getEmbeddingModelName(providerName);
+
+  if (meta?.embeddingModel && meta.embeddingModel !== activeModel) {
+    throw new Error(
+      `Vector store at "${storePath}" was built with embedding model ` +
+        `"${meta.embeddingModel}" but the active model is "${activeModel}". ` +
+        `Refusing to load it to avoid mixing incompatible embeddings.`,
+    );
+  }
+
+  return meta;
 };
 
 const FAISS_INDEX_FILENAME = "faiss.index";
@@ -182,104 +217,489 @@ const withUserIndexLock = (userId, task) => {
 // joins the running rebuild instead of starting another one.
 const inFlightRebuilds = new Map();
 
-/**
+// ─────────────────────────────────────────────────────────────────────────
+// Chunking. One shared implementation for every path that turns document
+// text into chunks, so uploads and migrations always produce identical
+// chunk boundaries/metadata.
+// ─────────────────────────────────────────────────────────────────────────
+const createSplitter = () =>
+  new RecursiveCharacterTextSplitter({
+    chunkSize: 1000,
+    chunkOverlap: 200,
+  });
 
-* Add a document's pages to the vector store.
-* pageTexts: [{ pageNumber: number|null, text: string }]
-  (pageNumber is null for formats without real page boundaries.)
-  */
-export const addPDFToVectorStore = (userId, pageTexts, pdfId, fileName) =>
-  withUserIndexLock(userId, () =>
-    addPDFToVectorStoreUnlocked(userId, pageTexts, pdfId, fileName),
-  );
+// The per-page text stored on a PDF record. Documents uploaded before
+// per-page text existed fall back to their flat extractedText with a null
+// pageNumber — a safe, non-destructive fallback, not a fabricated page.
+const getDocumentPageTexts = (pdf) => {
+  if (Array.isArray(pdf.pages) && pdf.pages.length > 0) {
+    return pdf.pages.map((page) => ({
+      pageNumber: page.pageNumber ?? null,
+      text: page.text,
+    }));
+  }
 
-const addPDFToVectorStoreUnlocked = async (userId, pageTexts, pdfId, fileName) => {
-  try {
-    console.log(`🔧 addPDFToVectorStore: userId=${userId}, file=${fileName}`);
+  return pdf.extractedText?.trim()
+    ? [{ pageNumber: null, text: pdf.extractedText }]
+    : [];
+};
 
-    if (!Array.isArray(pageTexts) || pageTexts.length === 0) {
-      throw new Error("PDF text is empty");
+// Chunk each page independently so a single chunk never straddles a page
+// boundary — this is what makes pageNumber reliable per chunk, and as a
+// side effect keeps each chunk topically coherent.
+const buildChunkDocs = async (pageTexts, { pdfId, fileName, userId }) => {
+  const splitter = createSplitter();
+  const docs = [];
+  let runningChunkIndex = 0;
+
+  for (const page of pageTexts) {
+    if (!page.text || page.text.trim().length === 0) continue;
+
+    const pageDocs = await splitter.createDocuments(
+      [page.text],
+      [
+        {
+          pdfId,
+          // documentId is an explicit alias for pdfId — this is the stable
+          // Mongo _id used everywhere for per-document filtering.
+          documentId: pdfId,
+          fileName,
+          userId,
+          pageNumber: page.pageNumber ?? null,
+        },
+      ],
+    );
+
+    for (const doc of pageDocs) {
+      doc.metadata.chunkIndex = runningChunkIndex;
+      runningChunkIndex += 1;
+      docs.push(doc);
+    }
+  }
+
+  return docs;
+};
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Embeds `texts`, optionally in caller-sized slices with a pause between
+// them (used by the migration script to stay inside per-minute limits).
+// `beforeEachBatch` runs before every request after the first — used to
+// confirm the caller still owns the document's claim. No retry of any
+// kind: an error — including a 429 quota error — is thrown to the caller
+// on its first occurrence.
+const embedTexts = async (
+  embeddings,
+  texts,
+  { batchSize, delayMs = 0, beforeEachBatch } = {},
+) => {
+  if (!batchSize || batchSize >= texts.length) {
+    return embeddings.embedDocuments(texts);
+  }
+
+  const vectors = [];
+
+  for (let i = 0; i < texts.length; i += batchSize) {
+    if (i > 0) {
+      if (delayMs > 0) await sleep(delayMs);
+      if (beforeEachBatch) await beforeEachBatch();
     }
 
-    const providerName = getActiveEmbeddingProviderName();
-    const embeddings = getEmbeddings(providerName);
+    const part = await embeddings.embedDocuments(texts.slice(i, i + batchSize));
+    vectors.push(...part);
+  }
 
-    const splitter = new RecursiveCharacterTextSplitter({
-      chunkSize: 1000,
-      chunkOverlap: 200,
-    });
+  return vectors;
+};
 
-    // Chunk each page independently so a single chunk never straddles a
-    // page boundary — this is what makes pageNumber reliable per chunk,
-    // and as a side effect keeps each chunk topically coherent.
-    let docs = [];
-    let runningChunkIndex = 0;
+// Returns the common dimensionality, or throws if the embedding response
+// doesn't line up with the chunks it's supposed to describe.
+const validateVectors = (vectors, expectedCount) => {
+  if (!Array.isArray(vectors) || vectors.length !== expectedCount) {
+    throw new Error(
+      `Embedding returned ${vectors?.length ?? 0} vector(s) for ${expectedCount} chunk(s).`,
+    );
+  }
 
-    for (const page of pageTexts) {
-      if (!page.text || page.text.trim().length === 0) continue;
+  const dimensions = vectors[0]?.length;
 
-      const pageDocs = await splitter.createDocuments(
-        [page.text],
-        [
-          {
-            pdfId: pdfId.toString(),
-            // documentId is an explicit alias for pdfId — this is the stable
-            // Mongo _id used everywhere for per-document filtering.
-            documentId: pdfId.toString(),
-            fileName,
-            userId: userId.toString(),
-            pageNumber: page.pageNumber ?? null,
+  if (!Number.isInteger(dimensions) || dimensions <= 0) {
+    throw new Error("Embedding returned an empty vector.");
+  }
+
+  for (const vector of vectors) {
+    if (vector.length !== dimensions) {
+      throw new Error("Embedding returned vectors of different lengths.");
+    }
+
+    for (const value of vector) {
+      if (!Number.isFinite(value)) {
+        throw new Error("Embedding returned a non-numeric vector value.");
+      }
+    }
+  }
+
+  return dimensions;
+};
+
+// ─────────────────────────────────────────────────────────────────────────
+// Embedding claims. Exactly one attempt at a time may embed a document:
+// it must first CLAIM the document (a conditional update that sets
+// embedding.status = "pending" with its own attemptId), and every later
+// write it makes is conditional on still holding that claim. A claim older
+// than EMBEDDING_CLAIM_STALE_MS without a heartbeat is treated as abandoned
+// (crashed worker) and may be taken over.
+// ─────────────────────────────────────────────────────────────────────────
+const EMBEDDING_CLAIM_STALE_MS = process.env.EMBEDDING_CLAIM_STALE_MS
+  ? parseInt(process.env.EMBEDDING_CLAIM_STALE_MS, 10)
+  : 15 * 60 * 1000;
+
+const newAttemptId = () => crypto.randomUUID();
+
+/**
+ * The `embedding` value to create a new PDF record with, so an upload owns
+ * its document's embedding claim from the moment the record exists — no
+ * other worker (e.g. a concurrent migration run) can claim it in between.
+ * Pass the record to indexNewDocument, which continues under this claim.
+ */
+export const newEmbeddingClaim = () => {
+  const { provider, model } = getEmbeddingSignature();
+
+  return {
+    status: "pending",
+    provider,
+    model,
+    attemptId: newAttemptId(),
+    claimedAt: new Date(),
+  };
+};
+
+class EmbeddingClaimLostError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = "EmbeddingClaimLostError";
+  }
+}
+
+// A document is claimable unless it's already "ready" for this signature,
+// or another attempt holds a live (non-stale) "pending" claim on it.
+const claimableFilter = (pdfId, provider, model) => ({
+  _id: pdfId,
+  $nor: [
+    {
+      "embedding.status": "ready",
+      "embedding.provider": provider,
+      "embedding.model": model,
+    },
+    {
+      "embedding.status": "pending",
+      "embedding.attemptId": { $exists: true },
+      "embedding.claimedAt": { $gt: new Date(Date.now() - EMBEDDING_CLAIM_STALE_MS) },
+    },
+  ],
+});
+
+// Why a claim couldn't be taken: "deleted", "already-ready" or
+// "in-progress" (another live attempt owns it).
+const explainUnclaimable = async (pdfId, provider, model) => {
+  const current = await PDF.findById(pdfId).select("embedding").lean();
+
+  if (!current) return "deleted";
+
+  if (
+    current.embedding?.status === "ready" &&
+    current.embedding.provider === provider &&
+    current.embedding.model === model
+  ) {
+    return "already-ready";
+  }
+
+  return "in-progress";
+};
+
+/**
+ * Chunk a document, embed every chunk, and save the chunks WITH their
+ * vectors to MongoDB. This is the only function that spends embedding-API
+ * quota for document content, and it does so at most once per document per
+ * embedding signature.
+ *
+ * Concurrency safety:
+ *   1. CLAIM — re-checks the document's CURRENT state in MongoDB and takes
+ *      ownership with one conditional update. Already-ready, deleted, or
+ *      owned-by-a-live-attempt documents are skipped before any embedding
+ *      call. (With `attemptId`, the caller already holds the claim — see
+ *      newEmbeddingClaim — and it's only verified.)
+ *   2. Chunk + embed entirely in memory; for multi-batch runs the claim is
+ *      re-verified (and refreshed) before every further request.
+ *   3. Insert rows tagged with this attemptId. They're invisible to rebuilds
+ *      until step 4.
+ *   4. COMMIT — status → "ready" only if this attempt still holds the claim.
+ *   5. Remove rows of other attempts for this document+signature (they can
+ *      never commit, since commit requires holding the claim).
+ * Any failure → ONLY this attempt's rows are deleted, and status → "failed"
+ * only if this attempt still holds the claim. A competing attempt's saved
+ * embeddings are never touched.
+ *
+ * Returns { skipped: null, provider, model, dimensions, attemptId, chunks }
+ * on success (chunks carry their saved row fields plus `values`), or
+ * { skipped: "already-ready" | "deleted" | "in-progress" } without having
+ * made any embedding call. Throws on embedding/validation/write failures,
+ * and with name "EmbeddingClaimLostError" if the claim was taken over
+ * mid-attempt.
+ */
+export const embedAndPersistDocument = async (
+  pdf,
+  { batchSize, delayMs, attemptId: existingAttemptId } = {},
+) => {
+  const { provider, model } = getEmbeddingSignature();
+  const pdfId = pdf._id;
+  const attemptId = existingAttemptId ?? newAttemptId();
+  const ownedFilter = { _id: pdfId, "embedding.attemptId": attemptId };
+
+  // 1. Claim (or verify an existing claim), refreshing claimedAt.
+  const claimed = existingAttemptId
+    ? await PDF.findOneAndUpdate(
+        { ...ownedFilter, "embedding.status": "pending" },
+        { $set: { "embedding.claimedAt": new Date() } },
+        { new: true },
+      )
+    : await PDF.findOneAndUpdate(
+        claimableFilter(pdfId, provider, model),
+        {
+          $set: {
+            embedding: {
+              status: "pending",
+              provider,
+              model,
+              attemptId,
+              claimedAt: new Date(),
+            },
           },
-        ],
+        },
+        { new: true },
       );
 
-      pageDocs.forEach((doc) => {
-        doc.metadata.chunkIndex = runningChunkIndex;
-        runningChunkIndex += 1;
-      });
+  if (!claimed) {
+    return { skipped: await explainUnclaimable(pdfId, provider, model) };
+  }
 
-      docs = docs.concat(pageDocs);
+  // Heartbeat: confirms this attempt still owns the claim and refreshes it.
+  const confirmClaim = async () => {
+    const result = await PDF.updateOne(
+      { ...ownedFilter, "embedding.status": "pending" },
+      { $set: { "embedding.claimedAt": new Date() } },
+    );
+
+    if (result.matchedCount === 0) {
+      throw new EmbeddingClaimLostError(
+        "Another attempt took over this document (or it was deleted) while it was being embedded.",
+      );
     }
+  };
+
+  try {
+    // Chunk from the CURRENT record (re-read by the claim), not from a copy
+    // the caller may have loaded earlier.
+    const docs = await buildChunkDocs(getDocumentPageTexts(claimed), {
+      pdfId: pdfId.toString(),
+      fileName: claimed.originalName,
+      userId: claimed.userId.toString(),
+    });
 
     if (docs.length === 0) {
-      throw new Error("PDF text is empty");
+      throw new Error("Document has no text to embed.");
     }
 
-    console.log(`Created ${docs.length} chunks across ${pageTexts.length} page(s)`);
-    console.log(`🔧 Embedding provider: ${providerName}`);
+    const embeddings = getEmbeddings(provider);
+    const vectors = await embedTexts(
+      embeddings,
+      docs.map((doc) => doc.pageContent),
+      { batchSize, delayMs, beforeEachBatch: confirmClaim },
+    );
+    const dimensions = validateVectors(vectors, docs.length);
 
-    const storePath = getUserVectorStorePath(userId, providerName);
+    const rows = docs.map((doc, i) => ({
+      _id: new mongoose.Types.ObjectId(),
+      userId: claimed.userId,
+      pdfId,
+      chunkIndex: doc.metadata.chunkIndex,
+      pageNumber: doc.metadata.pageNumber,
+      fileName: claimed.originalName,
+      text: doc.pageContent,
+      vector: encodeVector(vectors[i]),
+      embeddingProvider: provider,
+      embeddingModel: model,
+      embeddingDimensions: dimensions,
+      attemptId,
+    }));
 
-    let vectorStore;
+    await Chunk.insertMany(rows, { ordered: true });
 
-    if (hasVectorStore(storePath)) {
-      console.log("Loading existing vector store");
+    // 4. Commit — only while still holding the claim.
+    const committed = await PDF.updateOne(
+      { ...ownedFilter, "embedding.status": "pending" },
+      {
+        $set: {
+          embedding: {
+            status: "ready",
+            provider,
+            model,
+            dimensions,
+            chunkCount: rows.length,
+            embeddedAt: new Date(),
+            attemptId,
+          },
+        },
+      },
+    );
 
-      assertStoreProviderMatches(storePath, providerName);
-
-      vectorStore = await FaissStore.load(storePath, embeddings);
-
-      await vectorStore.addDocuments(docs);
-    } else {
-      console.log("Creating new vector store");
-
-      vectorStore = await FaissStore.fromDocuments(docs, embeddings);
+    if (committed.matchedCount === 0) {
+      throw new EmbeddingClaimLostError(
+        "Another attempt took over this document (or it was deleted) before its embeddings could be committed.",
+      );
     }
 
-    await vectorStore.save(storePath);
+    // 5. Garbage-collect other attempts' rows (never committed, never will be).
+    await Chunk.deleteMany({
+      pdfId,
+      embeddingProvider: provider,
+      embeddingModel: model,
+      attemptId: { $ne: attemptId },
+    }).catch(() => {});
 
-    writeStoreMetadata(storePath, providerName);
-
-    console.log(`Saved vector store to ${storePath}`);
+    console.log(
+      `[Embeddings] Saved ${rows.length} chunk embedding(s) for "${claimed.originalName}" (${provider}/${model}, ${dimensions} dims)`,
+    );
 
     return {
-      success: true,
-      chunks: docs.length,
+      skipped: null,
+      provider,
+      model,
+      dimensions,
+      attemptId,
+      chunks: rows.map((row, i) => ({ ...row, values: vectors[i] })),
     };
   } catch (error) {
-    console.error("❌ addPDFToVectorStore error:", error.message);
+    // Only ever this attempt's own rows, and only this attempt's claim.
+    await Chunk.deleteMany({ pdfId, attemptId }).catch(() => {});
+    await PDF.updateOne(ownedFilter, {
+      $set: {
+        embedding: {
+          status: "failed",
+          provider,
+          model,
+          attemptId,
+          lastError: safeErrorMessage(error),
+        },
+      },
+    }).catch(() => {});
+
     throw error;
   }
+};
+
+// A saved chunk row → the LangChain Document stored in FAISS's docstore.
+// Metadata matches exactly what retrieval/citations read (pdfId,
+// documentId, fileName, userId, pageNumber, chunkIndex).
+const toFaissDocument = (row) =>
+  new Document({
+    pageContent: row.text,
+    metadata: {
+      pdfId: row.pdfId.toString(),
+      documentId: row.pdfId.toString(),
+      fileName: row.fileName,
+      userId: row.userId.toString(),
+      pageNumber: row.pageNumber ?? null,
+      chunkIndex: row.chunkIndex,
+    },
+  });
+
+// Adds one freshly-persisted document's vectors to the user's existing
+// index (no embedding calls — vectors come from embedAndPersistDocument).
+// If the user has no index yet (first upload, or the disk was wiped), the
+// whole index is built from MongoDB instead, so a lost index comes back
+// complete rather than holding only the newest document.
+const appendPersistedChunksUnlocked = async (userId, persisted) => {
+  const { provider, dimensions, chunks } = persisted;
+  const storePath = getUserVectorStorePath(userId, provider);
+
+  if (!hasVectorStore(storePath)) {
+    return rebuildFromStoredChunksUnlocked(userId, provider);
+  }
+
+  const meta = assertStoreProviderMatches(storePath, provider);
+  const store = await FaissStore.load(storePath, new NoEmbeddingCallsAllowed());
+
+  if (store.index.getDimension() !== dimensions) {
+    throw new Error(
+      `Existing index has ${store.index.getDimension()} dimensions but new vectors have ${dimensions}.`,
+    );
+  }
+
+  await store.addVectors(
+    chunks.map((chunk) => chunk.values),
+    chunks.map(toFaissDocument),
+    { ids: chunks.map((chunk) => chunk._id.toString()) },
+  );
+
+  await saveVectorStoreAtomically(store, storePath, provider, {
+    source: meta?.source,
+    embeddingDimensions: dimensions,
+    chunkCount: store.index.ntotal(),
+  });
+
+  return { success: true, chunks: chunks.length };
+};
+
+/**
+ * Index a newly uploaded document: persist its chunk embeddings to MongoDB
+ * (the only step that calls the embedding API), then add those same
+ * vectors to the user's FAISS index.
+ *
+ * If the record was created with newEmbeddingClaim(), the upload already
+ * owns the document's claim and continues under it; otherwise it claims
+ * the document first.
+ *
+ * Throws if embedding/persisting fails (the PDF is then left with
+ * embedding.status "failed"). If persisting succeeds but updating FAISS
+ * fails, MongoDB is already correct, so the index is rebuilt from stored
+ * vectors — no further API calls — instead of failing the upload. If the
+ * document was skipped (already ready, deleted, or owned by another live
+ * attempt), nothing is embedded or indexed here.
+ */
+export const indexNewDocument = async (pdf) => {
+  const userId = pdf.userId.toString();
+  const ownsClaim =
+    pdf.embedding?.status === "pending" && Boolean(pdf.embedding?.attemptId);
+
+  const persisted = await embedAndPersistDocument(pdf, {
+    attemptId: ownsClaim ? pdf.embedding.attemptId : undefined,
+  });
+
+  if (persisted.skipped) {
+    console.warn(
+      `[Embeddings] Not indexing "${pdf.originalName}" here: ${persisted.skipped}.`,
+    );
+    return { success: true, chunks: 0, skipped: persisted.skipped };
+  }
+
+  try {
+    await withUserIndexLock(userId, () =>
+      appendPersistedChunksUnlocked(userId, persisted),
+    );
+  } catch (error) {
+    console.error(
+      `[VectorStore] Embeddings for "${pdf.originalName}" are saved, but updating FAISS failed: ${safeErrorMessage(error)}. Rebuilding from saved embeddings...`,
+    );
+
+    await reindexActiveProvider(userId).catch((rebuildError) =>
+      console.error(
+        `[VectorStore] Rebuild from saved embeddings failed for user ${userId}: ${safeErrorMessage(rebuildError)}`,
+      ),
+    );
+  }
+
+  return { success: true, chunks: persisted.chunks.length };
 };
 
 /**
@@ -868,12 +1288,12 @@ export async function* streamAnswer(userId, question, selectedDocIds = []) {
   yield { type: "done", sourcePDFs: narrowed.sourcePDFs, sources: narrowed.sources };
 }
 
-// Builds a brand-new FAISS store at a throwaway temp location, verifies it
-// looks structurally sound, and only THEN swaps it into `storePath` — one
-// atomic rename() per known file. The existing store at `storePath` (if any)
-// is never touched until the swap, so a crash/restart/kill at any point
-// before that leaves it fully intact and queryable; the only leftover is a
-// harmless temp directory.
+// Takes a fully-built FAISS store (in memory), saves it to a throwaway temp
+// location, verifies it looks structurally sound, and only THEN swaps it
+// into `storePath` — one atomic rename() per known file. The existing store
+// at `storePath` (if any) is never touched until the swap, so a
+// crash/restart/kill at any point before that leaves it fully intact and
+// queryable; the only leftover is a harmless temp directory.
 //
 // The temp dir is created INSIDE storePath itself, which is what makes this
 // work identically for both store layouts: for the flat legacy Ollama path
@@ -882,7 +1302,12 @@ export async function* streamAnswer(userId, question, selectedDocIds = []) {
 // sibling of "gemini/" and never touches it; for the nested Gemini path
 // (storePath is its own dedicated user_<id>/gemini/ directory) the temp dir
 // is simply nested one level deeper, with nothing else around it.
-const saveVectorStoreAtomically = async (newStore, storePath, providerName) => {
+const saveVectorStoreAtomically = async (
+  newStore,
+  storePath,
+  providerName,
+  metadataExtra = {},
+) => {
   fs.mkdirSync(storePath, { recursive: true });
 
   const tmpDir = path.join(
@@ -893,7 +1318,7 @@ const saveVectorStoreAtomically = async (newStore, storePath, providerName) => {
 
   try {
     await newStore.save(tmpDir);
-    writeStoreMetadata(tmpDir, providerName);
+    writeStoreMetadata(tmpDir, providerName, metadataExtra);
 
     // Verify before touching anything live.
     try {
@@ -917,153 +1342,281 @@ const saveVectorStoreAtomically = async (newStore, storePath, providerName) => {
   }
 };
 
-// Rebuilds `providerName`'s complete FAISS index for a user directly from
-// MongoDB — the source of truth for document text/pages/metadata — without
-// requiring re-upload. Shared by removePDFFromVectorStore (excludePdfId, so
-// a deleted document's chunks never reappear) and reindexActiveProvider (no
-// exclusion — a full rebuild for a provider switch). Always rebuilds
-// exactly one provider's store from scratch; never reads another provider's
-// vectors and never touches another provider's directory.
-const rebuildProviderIndexFromMongo = async (
+// MongoDB filter for a user's documents whose chunk embeddings are saved
+// (and committed) under the given provider/model.
+const readyDocumentsFilter = (userId, providerName) => ({
   userId,
-  providerName,
-  { excludePdfId } = {},
-) => {
-  const storePath = getUserVectorStorePath(userId, providerName);
+  "embedding.status": "ready",
+  "embedding.provider": providerName,
+  "embedding.model": getEmbeddingModelName(providerName),
+});
 
-  const query = excludePdfId
-    ? { userId, _id: { $ne: excludePdfId } }
-    : { userId };
-
-  const pdfs = await PDF.find(query);
-
-  const splitter = new RecursiveCharacterTextSplitter({
-    chunkSize: 1000,
-    chunkOverlap: 200,
+/**
+ * How many of a user's documents have text but NO saved embeddings for the
+ * given provider/model — i.e. documents that are not searchable until
+ * they're embedded (by the migration script, or a re-upload). Documents
+ * with no stored text at all aren't counted: they can't be embedded
+ * without the original file, and recovery already warns about them.
+ */
+export const countDocumentsWithoutStoredEmbeddings = (
+  userId,
+  providerName = getActiveEmbeddingProviderName(),
+) =>
+  PDF.countDocuments({
+    userId,
+    extractedText: { $exists: true, $ne: "" },
+    $nor: [
+      {
+        "embedding.status": "ready",
+        "embedding.provider": providerName,
+        "embedding.model": getEmbeddingModelName(providerName),
+      },
+    ],
   });
 
-  let allDocs = [];
+// Total committed chunks MongoDB holds for a user under one signature —
+// what an index built from stored embeddings should contain.
+const countStoredReadyChunks = async (userId, providerName) => {
+  const pdfs = await PDF.find(readyDocumentsFilter(userId, providerName))
+    .select("embedding.chunkCount")
+    .lean();
 
-  for (const pdf of pdfs) {
-    try {
-      // Skip old records that don't contain extracted text
-      if (!pdf.extractedText?.trim()) {
-        console.warn(`Skipping ${pdf.originalName} (no extracted text found)`);
-        continue;
+  return pdfs.reduce((sum, pdf) => sum + (pdf.embedding?.chunkCount || 0), 0);
+};
+
+/**
+ * Builds a user's complete FAISS index for one provider purely from chunk
+ * vectors saved in MongoDB. Makes NO embedding API calls — the FaissStore
+ * is given a NoEmbeddingCallsAllowed stand-in, so any accidental attempt
+ * throws instead of spending quota.
+ *
+ * Only documents committed as "ready" for the active provider/model are
+ * used. A document whose saved rows don't match its own record (wrong row
+ * count, or vectors whose dimensions differ from the rest) is skipped and
+ * reported — never partially added.
+ *
+ * Caller must hold the user's index lock.
+ */
+const buildFaissFromStoredChunksUnlocked = async (userId, providerName) => {
+  const model = getEmbeddingModelName(providerName);
+  const storePath = getUserVectorStorePath(userId, providerName);
+
+  const readyPdfs = await PDF.find(readyDocumentsFilter(userId, providerName))
+    .select("_id originalName embedding")
+    .sort({ uploadedAt: 1 })
+    .lean();
+
+  const vectors = [];
+  const docs = [];
+  const ids = [];
+  const skipped = [];
+  let dimensions = null;
+
+  for (const pdf of readyPdfs) {
+    // Only the committed attempt's rows; rows from any other attempt are
+    // uncommitted leftovers and must never be indexed.
+    const rows = await Chunk.find({
+      pdfId: pdf._id,
+      embeddingProvider: providerName,
+      embeddingModel: model,
+      attemptId: pdf.embedding.attemptId ?? { $exists: false },
+    })
+      .sort({ chunkIndex: 1 })
+      .lean();
+
+    const expectedDims = pdf.embedding.dimensions;
+    let problem = null;
+    let decoded = [];
+
+    if (rows.length === 0 || rows.length !== pdf.embedding.chunkCount) {
+      problem = `expected ${pdf.embedding.chunkCount} saved chunk(s), found ${rows.length}`;
+    } else if (dimensions !== null && expectedDims !== dimensions) {
+      problem = `${expectedDims}-dimension vectors, but this index uses ${dimensions}`;
+    } else {
+      try {
+        decoded = rows.map((row) => decodeVector(row.vector));
+      } catch (error) {
+        problem = error.message;
       }
 
-      // Prefer the stored per-page text (page-aware). Documents indexed
-      // before this upgrade won't have `pages`, so they fall back to the
-      // old flat-text behavior with pageNumber: null — this is a safe,
-      // non-destructive fallback, not a fabricated page number.
-      const pages =
-        Array.isArray(pdf.pages) && pdf.pages.length > 0
-          ? pdf.pages
-          : [{ pageNumber: null, text: pdf.extractedText }];
-
-      let runningChunkIndex = 0;
-
-      for (const page of pages) {
-        if (!page.text || page.text.trim().length === 0) continue;
-
-        const pageDocs = await splitter.createDocuments(
-          [page.text],
-          [
-            {
-              pdfId: pdf._id.toString(),
-              documentId: pdf._id.toString(),
-              fileName: pdf.originalName,
-              userId: userId.toString(),
-              pageNumber: page.pageNumber ?? null,
-            },
-          ],
-        );
-
-        pageDocs.forEach((doc) => {
-          doc.metadata.chunkIndex = runningChunkIndex;
-          runningChunkIndex += 1;
-        });
-
-        allDocs = allDocs.concat(pageDocs);
+      if (
+        !problem &&
+        decoded.some(
+          (vector, i) =>
+            vector.length !== expectedDims ||
+            rows[i].embeddingDimensions !== expectedDims,
+        )
+      ) {
+        problem = "saved vectors don't match the recorded dimensions";
       }
-    } catch (err) {
-      console.error(`Failed to process ${pdf.originalName}:`, err.message);
     }
+
+    if (problem) {
+      skipped.push({ pdfId: pdf._id.toString(), fileName: pdf.originalName, problem });
+      console.warn(
+        `[VectorStore] Skipping "${pdf.originalName}" (${pdf._id}) when building index: ${problem}. Re-embed it to make it searchable.`,
+      );
+      continue;
+    }
+
+    dimensions ??= expectedDims;
+
+    rows.forEach((row, i) => {
+      vectors.push(decoded[i]);
+      docs.push(toFaissDocument(row));
+      ids.push(row._id.toString());
+    });
   }
 
-  if (allDocs.length === 0) {
+  if (vectors.length === 0) {
     // Nothing to index — this IS the correct final state, so clearing the
-    // store directly (rather than through the atomic swap) is intentional,
-    // not a hazard: there is no "new store" to protect against losing.
+    // store directly (rather than through the atomic swap) is intentional:
+    // there is no "new store" to protect against losing.
     removeVectorStore(storePath, providerName);
 
-    console.log(
-      pdfs.length === 0
-        ? `No documents remain. ${providerName} vector store removed completely.`
-        : `No valid document chunks remain. ${providerName} vector store removed.`,
-    );
-
-    return { success: true, chunks: 0 };
+    return { success: true, chunks: 0, documents: 0, skipped };
   }
 
-  console.log(`Rebuilding ${providerName} FAISS index with ${allDocs.length} chunks...`);
+  const store = new FaissStore(new NoEmbeddingCallsAllowed(), {});
+  await store.addVectors(vectors, docs, { ids });
 
-  const embeddings = getEmbeddings(providerName);
-  const newStore = await FaissStore.fromDocuments(allDocs, embeddings);
+  await saveVectorStoreAtomically(store, storePath, providerName, {
+    source: STORE_SOURCE_STORED_EMBEDDINGS,
+    embeddingDimensions: dimensions,
+    chunkCount: vectors.length,
+  });
 
-  await saveVectorStoreAtomically(newStore, storePath, providerName);
+  console.log(
+    `[VectorStore] Built ${providerName} index for user ${userId} from saved embeddings: ${vectors.length} chunk(s), ${readyPdfs.length - skipped.length} document(s), 0 embedding API calls`,
+  );
 
-  console.log(`FAISS rebuilt successfully. Total chunks: ${allDocs.length}`);
-
-  return { success: true, chunks: allDocs.length };
+  return {
+    success: true,
+    chunks: vectors.length,
+    documents: readyPdfs.length - skipped.length,
+    skipped,
+  };
 };
 
 /**
-
-* Remove PDF from vector store
-  */
-export const removePDFFromVectorStore = async (userId, deletedPdfId) => {
-  try {
-    const providerName = getActiveEmbeddingProviderName();
-    const storePath = getUserVectorStorePath(userId, providerName);
-
-    // No vector store exists for the currently active provider. This
-    // deliberately does NOT touch any other provider's store for this user
-    // (e.g. rebuilding while AI_EMBEDDING_PROVIDER=gemini never rebuilds or
-    // deletes the legacy Ollama store, and vice versa) — each provider's
-    // index is only ever rebuilt while it is the active one, and only if it
-    // already existed (deleting a document never creates a brand-new index
-    // for a provider that was never indexed in the first place).
-    if (!hasVectorStore(storePath)) {
-      console.log(`No ${providerName} vector store found.`);
-      return;
-    }
-
-    assertStoreProviderMatches(storePath, providerName);
-
-    await withUserIndexLock(userId, () =>
-      rebuildProviderIndexFromMongo(userId, providerName, {
-        excludePdfId: deletedPdfId,
-      }),
-    );
-  } catch (error) {
-    console.error("removePDFFromVectorStore error:", error.message);
-  }
-};
-
-/**
- * Rebuilds the ACTIVE embedding provider's complete FAISS index for a user,
- * directly from MongoDB — the explicit re-index path for provider
- * switching. MongoDB stays the sole source of truth for document text; this
- * never reads from, mixes with, or deletes any OTHER provider's store, and
- * never mixes Nomic/Gemini vectors in one index (it's always a from-scratch
- * rebuild for a single provider).
+ * Rebuild entry point used by re-index, startup recovery, and as the
+ * fallback when a delete/upload couldn't edit the index in place.
  *
- * Re-embedding a user's entire document set is a real, potentially slow and
- * costly operation (real Ollama/Gemini API calls), so it runs only when
- * explicitly requested (POST /api/pdf/reindex) or when startup recovery
- * finds the active provider's index missing/invalid (see
- * recoverVectorStoresOnStartup) — never for a healthy index.
+ * Safety guard for LEGACY indexes (built before embeddings were saved —
+ * e.g. an existing local Ollama index): if one exists, loads fine, and the
+ * user still has documents with no saved embeddings, it is KEPT rather
+ * than replaced — replacing it now would silently drop those documents
+ * from search until they're migrated. It's replaced only once nothing
+ * would be lost, or if it's missing/corrupted/mismatched.
+ *
+ * Caller must hold the user's index lock.
+ */
+const rebuildFromStoredChunksUnlocked = async (userId, providerName) => {
+  const storePath = getUserVectorStorePath(userId, providerName);
+  const pendingDocuments = await countDocumentsWithoutStoredEmbeddings(
+    userId,
+    providerName,
+  );
+
+  if (hasVectorStore(storePath) && pendingDocuments > 0) {
+    const meta = readStoreMetadata(storePath);
+    const isLegacy = meta?.source !== STORE_SOURCE_STORED_EMBEDDINGS;
+
+    if (isLegacy && (await diagnoseVectorStore(storePath, providerName, userId)) === null) {
+      console.warn(
+        `[VectorStore] Keeping existing (pre-migration) ${providerName} index for user ${userId}: ${pendingDocuments} document(s) have no saved embeddings yet, and rebuilding now would drop them from search. Run the embedding migration first.`,
+      );
+
+      return {
+        success: true,
+        chunks: 0,
+        documents: 0,
+        skipped: [],
+        pendingDocuments,
+        keptLegacyIndex: true,
+      };
+    }
+  }
+
+  const result = await buildFaissFromStoredChunksUnlocked(userId, providerName);
+
+  return { ...result, pendingDocuments, keptLegacyIndex: false };
+};
+
+/**
+ * Remove a deleted document's chunks from the user's FAISS index in place,
+ * by matching each stored chunk's pdfId metadata. No embedding calls, and
+ * it works on legacy (pre-migration) indexes too, so deleting one document
+ * never drops other, not-yet-migrated documents from search.
+ *
+ * Call this AFTER the PDF and its Chunk rows are deleted from MongoDB: if
+ * editing the index fails, it falls back to a rebuild from saved
+ * embeddings, which then naturally excludes the deleted document.
+ */
+export const removePDFFromVectorStore = async (userId, deletedPdfId) => {
+  const providerName = getActiveEmbeddingProviderName();
+  const storePath = getUserVectorStorePath(userId, providerName);
+  const targetId = deletedPdfId.toString();
+
+  // Never creates an index for a user/provider that doesn't have one, and
+  // never touches another provider's store.
+  if (!hasVectorStore(storePath)) {
+    console.log(`No ${providerName} vector store found.`);
+    return;
+  }
+
+  try {
+    await withUserIndexLock(userId, async () => {
+      const meta = assertStoreProviderMatches(storePath, providerName);
+      const store = await FaissStore.load(storePath, new NoEmbeddingCallsAllowed());
+
+      const idsToDelete = [];
+      for (const [id, doc] of store.getDocstore()._docs) {
+        if (doc?.metadata?.pdfId === targetId) idsToDelete.push(id);
+      }
+
+      if (idsToDelete.length === 0) return;
+
+      if (idsToDelete.length === store.index.ntotal()) {
+        removeVectorStore(storePath, providerName);
+        console.log(`Removed last document. ${providerName} vector store removed.`);
+        return;
+      }
+
+      await store.delete({ ids: idsToDelete });
+
+      await saveVectorStoreAtomically(store, storePath, providerName, {
+        source: meta?.source,
+        embeddingDimensions: store.index.getDimension(),
+        chunkCount: store.index.ntotal(),
+      });
+
+      console.log(
+        `Removed ${idsToDelete.length} chunk(s) of document ${targetId} from the ${providerName} index.`,
+      );
+    });
+  } catch (error) {
+    console.error(
+      `removePDFFromVectorStore error: ${safeErrorMessage(error)}. Rebuilding from saved embeddings...`,
+    );
+
+    await reindexActiveProvider(userId).catch((rebuildError) =>
+      console.error(
+        `[VectorStore] Rebuild after delete failed for user ${userId}: ${safeErrorMessage(rebuildError)}`,
+      ),
+    );
+  }
+};
+
+/**
+ * Rebuilds the ACTIVE embedding provider's FAISS index for a user from the
+ * chunk embeddings saved in MongoDB. Makes no embedding API calls, so it's
+ * safe to run on every restart (startup recovery), on demand
+ * (POST /api/pdf/reindex), and as a fallback after an index edit fails.
+ *
+ * Documents without saved embeddings for the active provider/model are
+ * NOT embedded here — they're reported via `pendingDocuments` and need the
+ * one-time migration (scripts/migrateEmbeddings.js).
  *
  * Concurrent calls for the same user share one rebuild.
  */
@@ -1074,17 +1627,18 @@ export const reindexActiveProvider = (userId) => {
 
   const providerName = getActiveEmbeddingProviderName();
   const rebuild = withUserIndexLock(key, () =>
-    rebuildProviderIndexFromMongo(key, providerName),
+    rebuildFromStoredChunksUnlocked(key, providerName),
   ).finally(() => inFlightRebuilds.delete(key));
 
   inFlightRebuilds.set(key, rebuild);
   return rebuild;
 };
 
-// Error messages from embedding SDKs/drivers are logged during startup
-// recovery, so scrub anything secret-shaped out of them first and cap the
-// length (some SDK errors embed full response bodies).
-const safeErrorMessage = (error) => {
+// Error messages from embedding SDKs/drivers are logged (and saved as a
+// document's embedding.lastError), so scrub anything secret-shaped out of
+// them first and cap the length (some SDK errors embed full response
+// bodies).
+export const safeErrorMessage = (error) => {
   let message = String(error?.message || error || "Unknown error");
 
   for (const secret of [
@@ -1103,25 +1657,26 @@ const safeErrorMessage = (error) => {
     .slice(0, 300);
 };
 
-// Returns null if the active provider's store at `storePath` exists and is
-// loadable, otherwise a short human-readable reason it needs rebuilding.
-const diagnoseVectorStore = async (storePath, providerName, embeddings) => {
+// Returns null if the active provider's store at `storePath` exists, is
+// loadable, and (for indexes built from saved embeddings) holds exactly as
+// many chunks as MongoDB says it should; otherwise a short human-readable
+// reason it needs rebuilding. Reads files and MongoDB only — never embeds.
+const diagnoseVectorStore = async (storePath, providerName, userId) => {
   if (!hasVectorStore(storePath)) return "missing";
 
+  let meta;
   try {
-    assertStoreProviderMatches(storePath, providerName);
+    meta = assertStoreProviderMatches(storePath, providerName);
   } catch {
-    return "built with a different embedding provider";
+    return "built with a different embedding provider or model";
   }
 
+  let vectorCount;
   try {
     verifyStoreFiles(storePath);
 
-    // Loading doesn't embed anything — it only reads the files — so this
-    // costs no API calls. An index whose vector count disagrees with its
-    // docstore mapping would return wrong/missing chunks at query time.
-    const store = await FaissStore.load(storePath, embeddings);
-    const vectorCount = store.index.ntotal();
+    const store = await FaissStore.load(storePath, new NoEmbeddingCallsAllowed());
+    vectorCount = store.index.ntotal();
     const mappingCount = Object.keys(store.getMapping()).length;
 
     if (vectorCount === 0 || vectorCount !== mappingCount) {
@@ -1131,34 +1686,39 @@ const diagnoseVectorStore = async (storePath, providerName, embeddings) => {
     return "corrupted (could not be loaded)";
   }
 
+  // Legacy indexes can't be compared against MongoDB (they may hold
+  // documents that have no saved embeddings yet), so only indexes built
+  // from saved embeddings get the count check.
+  if (meta?.source === STORE_SOURCE_STORED_EMBEDDINGS) {
+    const expected = await countStoredReadyChunks(userId, providerName);
+
+    if (expected !== vectorCount) {
+      return `out of date (index has ${vectorCount} chunk(s), MongoDB has ${expected})`;
+    }
+  }
+
   return null;
 };
 
 /**
  * Startup self-healing for hosts with an ephemeral filesystem (Render Free
- * wipes vectorstore/ on every restart, spin-down, and redeploy). MongoDB
- * stays the source of truth: for every user who has documents there, check
- * the ACTIVE provider's FAISS index and, only if it's missing/invalid,
- * rebuild it via reindexActiveProvider — the same code path as
- * POST /api/pdf/reindex. Healthy indexes are left untouched, other
- * providers' stores are never inspected or modified, and users are
- * processed one at a time to keep memory and embedding-API usage low.
+ * wipes vectorstore/ on every restart, spin-down, and redeploy). For every
+ * user with documents, check the ACTIVE provider's FAISS index and, only
+ * if it's missing/invalid/out of date, rebuild it from the chunk
+ * embeddings saved in MongoDB.
+ *
+ * Makes NO embedding API calls (and so needs no GEMINI_API_KEY): documents
+ * without saved embeddings are only reported, never embedded here — that
+ * is what the one-time migration script is for. Other providers' stores
+ * are never inspected or modified, and users are processed one at a time
+ * to keep memory low.
  *
  * Never throws: intended to be fired (not awaited) after the server starts
  * listening, so a slow or failing rebuild never keeps the API offline.
  */
 export const recoverVectorStoresOnStartup = async () => {
   const providerName = getActiveEmbeddingProviderName();
-
-  let embeddings;
-  try {
-    embeddings = getEmbeddings(providerName);
-  } catch (error) {
-    console.error(
-      `[VectorStore] Startup recovery skipped: ${providerName} embeddings unavailable: ${safeErrorMessage(error)}`,
-    );
-    return;
-  }
+  const model = getEmbeddingModelName(providerName);
 
   let userIds;
   let usersWithoutText;
@@ -1182,39 +1742,45 @@ export const recoverVectorStoresOnStartup = async () => {
   }
 
   console.log(
-    `[VectorStore] Startup check: ${userIds.length} user(s) with documents, provider=${providerName}`,
+    `[VectorStore] Startup check: ${userIds.length} user(s) with documents, provider=${providerName}, model=${model} (rebuilds use saved embeddings only)`,
   );
 
   let healthy = 0;
   let rebuilt = 0;
   let failed = 0;
+  let pendingTotal = 0;
 
   for (const userId of userIds) {
-    const storePath = getUserVectorStorePath(userId, providerName);
-    const problem = await diagnoseVectorStore(storePath, providerName, embeddings);
-
-    if (!problem) {
-      healthy += 1;
-      continue;
-    }
-
-    console.log(
-      `[VectorStore] FAISS index ${problem} for user ${userId}. Starting automatic rebuild...`,
-    );
-
     try {
-      const result = await reindexActiveProvider(userId);
+      const storePath = getUserVectorStorePath(userId, providerName);
+      const problem = await diagnoseVectorStore(storePath, providerName, userId);
 
-      if (result.chunks === 0) {
+      if (!problem) {
+        const pending = await countDocumentsWithoutStoredEmbeddings(userId, providerName);
+        pendingTotal += pending;
+        healthy += 1;
+
+        if (pending > 0) {
+          console.warn(
+            `[VectorStore] User ${userId}: index healthy, but ${pending} document(s) have no saved embeddings yet.`,
+          );
+        }
+        continue;
+      }
+
+      console.log(
+        `[VectorStore] FAISS index ${problem} for user ${userId}. Rebuilding from saved embeddings...`,
+      );
+
+      const result = await reindexActiveProvider(userId);
+      pendingTotal += result.pendingDocuments || 0;
+      rebuilt += 1;
+
+      if (result.pendingDocuments > 0) {
         console.warn(
-          `[VectorStore] Rebuild for user ${userId} produced 0 chunks — MongoDB has no usable document text for this user. Documents must be re-uploaded.`,
-        );
-      } else {
-        console.log(
-          `[VectorStore] Rebuild completed for user ${userId}: ${result.chunks} chunks`,
+          `[VectorStore] User ${userId}: ${result.pendingDocuments} document(s) have no saved embeddings and are not searchable until migrated.`,
         );
       }
-      rebuilt += 1;
     } catch (error) {
       failed += 1;
       console.error(
@@ -1224,6 +1790,26 @@ export const recoverVectorStoresOnStartup = async () => {
   }
 
   console.log(
-    `[VectorStore] Startup check done: ${healthy} healthy, ${rebuilt} rebuilt, ${failed} failed`,
+    `[VectorStore] Startup check done: ${healthy} healthy, ${rebuilt} rebuilt from saved embeddings, ${failed} failed, 0 embedding API calls`,
   );
+
+  if (pendingTotal > 0) {
+    console.warn(
+      `[VectorStore] ${pendingTotal} document(s) have no saved embeddings for ${providerName}/${model}. Run "npm run migrate:embeddings" to embed them once.`,
+    );
+  }
 };
+
+/**
+ * Number of chunks a document will produce (no embedding calls). Used by
+ * the migration script's dry run to estimate API usage before spending any
+ * quota.
+ */
+export const countChunksForDocument = async (pdf) =>
+  (
+    await buildChunkDocs(getDocumentPageTexts(pdf), {
+      pdfId: pdf._id.toString(),
+      fileName: pdf.originalName,
+      userId: pdf.userId.toString(),
+    })
+  ).length;
