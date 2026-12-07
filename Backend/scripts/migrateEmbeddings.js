@@ -12,7 +12,10 @@
  *                                       [--rebuild-index]
  *
  *   --dry-run        List what would be embedded and estimate API requests.
- *                    Makes NO embedding calls and writes nothing.
+ *                    Strictly read-only: makes NO embedding calls, and
+ *                    creates/changes nothing in MongoDB — not even the
+ *                    collections and indexes Mongoose would normally create
+ *                    automatically on connect (see DRY_RUN_CONNECT_OPTIONS).
  *   --yes            Required for a real run (guards against running it
  *                    against the wrong database by accident).
  *   --user <id>      Only migrate this user's documents.
@@ -269,6 +272,18 @@ export const runMigration = async (options, log = console) => {
   return summary;
 };
 
+// Mongoose normally creates each model's collection and indexes as soon as
+// it connects (e.g. the empty `chunks` collection and its indexes, on a
+// database the new server hasn't started against yet). A dry run must not
+// change the database at all, so it connects with both turned off. Mongoose
+// checks these only after the connection opens, so setting them here
+// applies to models already loaded by the imports above. The real
+// migration connects with Mongoose's defaults, unchanged.
+export const DRY_RUN_CONNECT_OPTIONS = Object.freeze({
+  autoIndex: false,
+  autoCreate: false,
+});
+
 // Host only — never print credentials.
 const describeDatabase = (uri) => {
   try {
@@ -294,7 +309,21 @@ const main = async () => {
     );
   }
 
-  await mongoose.connect(uri);
+  await mongoose.connect(
+    uri,
+    options.dryRun ? { ...DRY_RUN_CONNECT_OPTIONS } : undefined,
+  );
+
+  if (options.dryRun) {
+    // Mongoose's connect-time model setup (collection/index creation) runs
+    // in the background and could otherwise still be in flight when a quick
+    // dry run disconnects. Wait for it here, so the read-only settings
+    // above are what decide it — deterministically — rather than timing.
+    // With those settings it does nothing.
+    await Promise.all(
+      mongoose.modelNames().map((name) => mongoose.model(name).init()),
+    );
+  }
 
   try {
     const summary = await runMigration(options);
