@@ -2,6 +2,7 @@ import fs from "fs/promises";
 import path from "path";
 import User from "../models/User.js";
 import PDF from "../models/PDF.js";
+import Chunk from "../models/Chunk.js";
 import Chat from "../models/Chat.js";
 
 const ensureDir = async (dirPath) => {
@@ -86,6 +87,7 @@ export const deleteUserEverything = async ({
 }) => {
   // Delete PDF records first (also gives us a chance to match file paths)
   await PDF.deleteMany({ userId: safeParseObjectId(userId) });
+  await Chunk.deleteMany({ userId: safeParseObjectId(userId) });
   await Chat.deleteMany({ userId: safeParseObjectId(userId) });
 
   await User.findByIdAndDelete(userId);

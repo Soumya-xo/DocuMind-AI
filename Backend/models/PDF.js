@@ -1,5 +1,34 @@
 import mongoose from "mongoose";
 
+// Records whether this document's chunk embeddings are saved in the Chunk
+// collection, and under which embedding signature. `status: "ready"` is
+// the commit point: only then are its Chunk rows used to build FAISS.
+// Absent on documents uploaded before embeddings were persisted — those
+// need a one-time migration (scripts/migrateEmbeddings.js).
+const embeddingStateSchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: ["pending", "ready", "failed"],
+      required: true,
+    },
+    provider: { type: String },
+    model: { type: String },
+    dimensions: { type: Number },
+    chunkCount: { type: Number },
+    embeddedAt: { type: Date },
+    lastError: { type: String },
+    // The attempt that currently owns this document's embedding (status
+    // "pending"), or that produced its saved chunks ("ready") or failed
+    // ("failed"). Only that attempt may change the status.
+    attemptId: { type: String },
+    // When the owning attempt last showed it was alive. A "pending" claim
+    // older than the stale window may be taken over (crashed worker).
+    claimedAt: { type: Date },
+  },
+  { _id: false },
+);
+
 const pdfSchema = new mongoose.Schema(
   {
     userId: {
@@ -48,6 +77,10 @@ const pdfSchema = new mongoose.Schema(
     },
     vectorStoreId: {
       type: String, // unique key for this PDF's vector store
+    },
+    embedding: {
+      type: embeddingStateSchema,
+      default: undefined,
     },
     uploadedAt: {
       type: Date,

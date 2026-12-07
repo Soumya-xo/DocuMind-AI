@@ -2,8 +2,10 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import PDF from "../models/PDF.js";
+import Chunk from "../models/Chunk.js";
 import {
-  addPDFToVectorStore,
+  indexNewDocument,
+  newEmbeddingClaim,
   removePDFFromVectorStore,
   reindexActiveProvider,
 } from "../utils/ragService.js";
@@ -128,18 +130,23 @@ export const uploadPDFs = async (req, res) => {
           pages: fileData.pageTexts,
           fileSize: file.size,
           pageCount: fileData.pages,
+          // Created already holding the embedding claim, so no other
+          // worker (e.g. a concurrent migration run) can start embedding
+          // this document before indexNewDocument does.
+          embedding: newEmbeddingClaim(),
         });
 
         console.log(`Saved to MongoDB: ${pdf._id}`);
 
-        await addPDFToVectorStore(
-          req.user._id.toString(),
-          fileData.pageTexts,
-          pdf._id.toString(),
-          file.originalname,
-        );
+        // Embeds the chunks, saves them (with vectors) to MongoDB, then
+        // updates FAISS. On an embedding failure (e.g. a Gemini 429) this
+        // throws and the record is KEPT with embedding.status = "failed" —
+        // its text is in MongoDB, so it can be embedded later (migration
+        // script) without re-uploading. Only the uploaded file is removed
+        // below, as before.
+        await indexNewDocument(pdf);
 
-        console.log("✅ Indexed in FAISS");
+        console.log("✅ Embeddings saved and indexed in FAISS");
 
         uploadedPDFs.push({
           id: pdf._id,
@@ -195,7 +202,7 @@ export const getUserPDFs = async (req, res) => {
       .sort({
         uploadedAt: -1,
       })
-      .select("originalName fileSize pageCount uploadedAt");
+      .select("originalName fileSize pageCount uploadedAt embedding.status");
 
     res.json({
       success: true,
@@ -394,9 +401,13 @@ export const deletePDF = async (req, res) => {
       fs.unlinkSync(filePath);
     }
 
-    await removePDFFromVectorStore(req.user._id.toString(), pdf._id.toString());
-
+    // MongoDB first (the source of truth), then the FAISS cache. If editing
+    // the index fails, removePDFFromVectorStore rebuilds it from saved
+    // embeddings — which by then no longer include this document.
     await PDF.findByIdAndDelete(pdf._id);
+    await Chunk.deleteMany({ pdfId: pdf._id });
+
+    await removePDFFromVectorStore(req.user._id.toString(), pdf._id.toString());
 
     res.json({
       success: true,
@@ -416,22 +427,32 @@ export const deletePDF = async (req, res) => {
  * POST /api/pdf/reindex
  *
  * Rebuilds the caller's FAISS index for the CURRENTLY ACTIVE embedding
- * provider directly from their documents already stored in MongoDB — no
- * re-upload required. This is the explicit, user-triggered counterpart to
- * switching AI_EMBEDDING_PROVIDER: after changing that env var and
- * restarting the server, calling this endpoint backfills the new
- * provider's index from existing data. The same rebuild also runs
- * automatically on startup, but only for users whose active-provider index
- * is missing/invalid (see recoverVectorStoresOnStartup in ragService.js).
+ * provider from the chunk embeddings saved in MongoDB. Makes no embedding
+ * API calls, so it costs no quota. Documents without saved embeddings for
+ * the active provider/model are not embedded here; they are reported as
+ * pendingDocuments and need the one-time migration
+ * (scripts/migrateEmbeddings.js). The same rebuild runs automatically on
+ * startup for users whose index is missing/invalid/out of date (see
+ * recoverVectorStoresOnStartup in ragService.js).
  */
 export const reindexDocuments = async (req, res) => {
   try {
     const result = await reindexActiveProvider(req.user._id.toString());
 
+    let message = result.keptLegacyIndex
+      ? "Your existing index was kept: some documents don't have saved embeddings yet, and rebuilding now would remove them from search."
+      : `Re-indexed ${result.chunks} chunk(s) from saved embeddings.`;
+
+    if (result.pendingDocuments > 0) {
+      message += ` ${result.pendingDocuments} document(s) are waiting to be embedded and aren't searchable yet.`;
+    }
+
     res.json({
       success: true,
-      message: `Re-indexed ${result.chunks} chunk(s) for the active embedding provider.`,
+      message,
       chunks: result.chunks,
+      pendingDocuments: result.pendingDocuments,
+      keptLegacyIndex: result.keptLegacyIndex,
     });
   } catch (error) {
     console.error("Reindex Error:", error);

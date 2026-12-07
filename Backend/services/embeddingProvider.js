@@ -148,6 +148,15 @@ class GeminiEmbeddings extends Embeddings {
   }
 }
 
+// Test-only seam: lets the test suite substitute a deterministic, offline
+// Embeddings implementation (and simulate failures such as a 429) without
+// touching Ollama or the Gemini API. Never set outside tests.
+let embeddingsFactoryOverride = null;
+
+export const setEmbeddingsFactoryForTesting = (factory) => {
+  embeddingsFactoryOverride = factory;
+};
+
 /**
  * Build the embeddings client for a given (or the active) provider. This is
  * the ONLY place that constructs an embeddings object — callers must never
@@ -157,6 +166,8 @@ class GeminiEmbeddings extends Embeddings {
 export const getEmbeddings = (
   providerName = getActiveEmbeddingProviderName(),
 ) => {
+  if (embeddingsFactoryOverride) return embeddingsFactoryOverride(providerName);
+
   if (providerName === GEMINI_EMBEDDING_PROVIDER) {
     // Validate eagerly (not just on first embed call) so a misconfigured
     // Gemini provider fails immediately with a clear error instead of
@@ -170,6 +181,41 @@ export const getEmbeddings = (
     baseUrl: OLLAMA_BASE_URL,
   });
 };
+
+/**
+ * The embedding signature saved chunk vectors are tagged with (see
+ * models/Chunk.js). Vectors are only ever combined in one FAISS index when
+ * provider AND model match — dimensions are checked separately against
+ * what was actually returned/stored.
+ */
+export const getEmbeddingSignature = (
+  providerName = getActiveEmbeddingProviderName(),
+) => ({ provider: providerName, model: getEmbeddingModelName(providerName) });
+
+/**
+ * A stand-in Embeddings object for code paths that must NEVER call an
+ * embedding API: rebuilding/editing a FAISS index from vectors already
+ * stored in MongoDB. FaissStore requires an Embeddings instance even when
+ * it's only given precomputed vectors; this one throws if anything tries to
+ * use it, so "no API calls during recovery" is enforced, not just intended.
+ */
+export class NoEmbeddingCallsAllowed extends Embeddings {
+  constructor() {
+    super({});
+  }
+
+  async embedDocuments() {
+    throw new Error(
+      "Embedding API call attempted in a code path that must only use stored vectors.",
+    );
+  }
+
+  async embedQuery() {
+    throw new Error(
+      "Embedding API call attempted in a code path that must only use stored vectors.",
+    );
+  }
+}
 
 export const getEmbeddingProviderConfig = () => {
   const provider = getActiveEmbeddingProviderName();
