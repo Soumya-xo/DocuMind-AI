@@ -16,6 +16,13 @@
 - [ ] Compare different embedding models
 - [ ] Compare different retrieval strategies
 
+### 🧩 Known Issues (from code review)
+- [ ] Embeddings have no fallback: with `AI_EMBEDDING_PROVIDER=gemini`, uploads fail when Gemini rejects the server region (`400 FAILED_PRECONDITION`) or the quota is exhausted
+- [ ] Off-topic questions still retrieve the closest chunks (relevance floor is only relative); tune `RAG_MAX_L2_DISTANCE` from real logged distances
+- [ ] When the model omits the `CHUNKS_USED` marker, all retrieved chunks are cited; log how often this happens
+- [ ] `generateText` reports `provider: "gemini"` even when Groq produced the answer (affects logs only)
+- [ ] Image chat needs Ollama, so it is unavailable on Render
+
 ### 🧠 Conversation Memory
 - [ ] Add conversation-level memory
 - [ ] Support follow-up questions using previous context
@@ -78,7 +85,6 @@
 - [ ] Add password reset flow
 - [ ] Add session management
 - [ ] Add refresh tokens
-- [ ] Add account deletion
 - [ ] Improve API rate limiting
 - [ ] Add additional security logging
 
@@ -133,13 +139,11 @@
 ## 🧪 Testing & Reliability
 
 - [ ] Expand backend unit tests
-- [ ] Add integration tests
+- [ ] Add more integration tests (only the upload route has HTTP-level tests so far)
 - [ ] Add RAG evaluation tests
 - [ ] Add authentication security tests
 - [ ] Add end-to-end frontend tests
 - [ ] Test large document ingestion
-- [ ] Test provider failure scenarios
-- [ ] Test vector-store recovery
 - [ ] Add CI/CD automated testing
 
 ---
@@ -179,6 +183,8 @@
 - [x] Ollama integration
 - [x] Gemini integration
 - [x] Gemini fallback
+- [x] Groq fallback (temporary Gemini errors and unsupported region)
+- [x] `AI_SKIP_OLLAMA` for hosts without Ollama
 - [x] Multiple embedding providers
 - [x] LLaVA image understanding
 - [x] Image + text chat
@@ -193,6 +199,17 @@
 - [x] Regenerate responses
 - [x] Voice input
 - [x] Clickable source citations
+- [x] Citations narrowed to chunks the model used (none for "not in the documents" answers)
+- [x] Per-file upload error reasons in the UI
+- [x] Account deletion
+
+### Reliability & Testing
+- [x] Chunk embeddings saved in MongoDB
+- [x] Automatic FAISS recovery on startup (no embedding API calls)
+- [x] Read-only embedding migration dry run
+- [x] Offline backend test suite (embeddings, providers, upload route, citations)
+- [x] Provider failure scenario tests
+- [x] Vector-store recovery tests
 
 ### Infrastructure
 - [x] Atomic FAISS rebuild

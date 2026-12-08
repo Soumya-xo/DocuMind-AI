@@ -1,96 +1,103 @@
 # DocuMind AI
+
 > An AI-powered document assistant that lets you upload documents, ask questions, and get grounded answers with source citations using Retrieval-Augmented Generation (RAG).
+
 ## 🚀 Live Demo
+
 - **Frontend:** https://docu-mind-ai-seven-navy.vercel.app
 - **Backend:** https://documind-ai-backend-aisl.onrender.com
+
 ---
+
 ## ✨ Features
+
 ### 📄 Document Intelligence
-- Upload and process:
-  - PDF
-  - DOCX
-  - TXT
-  - Markdown
-  - CSV
-  - XLSX
-- Automatic text extraction and chunking
+
+- Upload and process PDF, DOCX, TXT, Markdown, CSV and XLSX (max 10 MB per file, up to 10 files at once)
+- Automatic text extraction and chunking (1,000-character chunks, 200-character overlap)
 - Page-aware PDF processing
-- Document metadata stored in MongoDB
+- Document text, pages and chunk embeddings stored in MongoDB
 - Per-user document isolation
+- Clear upload errors: if a file can't be processed, the upload panel shows the reason for each file
+
 ### 🤖 AI-Powered RAG
+
 - Retrieval-Augmented Generation using FAISS
 - Semantic similarity search
-- Relevance filtering before generation
-- Grounded responses based on document context
-- Prevents unrelated documents from being used as context
-- Supports chatting with:
-  - All documents
-  - Selected documents
-  - A single document
+- Relevance filtering before generation (chunks must be close to the best match for the question)
+- Grounded responses: the model is told to answer only from the retrieved context and to say when the documents don't contain the answer
+- Chat with all documents, selected documents, or a single document
+
 ### 📚 Source Citations
-- Answers include document sources
-- PDF citations include page information when available
-- Sources are clickable from the chat interface
-- Retrieved chunks retain document and page metadata
+
+- Answers include the document and page they came from
+- Citations are narrowed to the chunks the model reports it actually used
+- When the model reports it used no chunks (e.g. "the documents don't contain that"), no citations are shown
+- Citations are clickable and open the document at the cited page
+
 ### ⚡ Streaming Responses
-- AI responses stream progressively using SSE
-- Chat UI updates while the model is generating
-- Structured source information is returned with the final response
-### 🧠 Multiple AI Providers
-#### Local Development
-Uses Ollama:
-- `llama3.2` — text generation
-- `nomic-embed-text` — embeddings
-- `llava:7b` — image understanding
-#### Production
-Uses Google Gemini:
-- Gemini Flash — text generation
-- `gemini-embedding-001` — embeddings
-The AI provider is configurable through environment variables.
-### 🔄 AI Provider Fallback
-When configured for Ollama, the application can fall back to Gemini if Ollama is unavailable before generation starts.
+
+- AI responses stream progressively using Server-Sent Events (SSE)
+- Structured source information is sent with the final event
+
+### 🧠 AI Providers and Fallback
+
+| Task | Provider |
+|---|---|
+| Text generation | Ollama `llama3.2` → Gemini (`GEMINI_MODEL`, retried) → Gemini (`GEMINI_FALLBACK_MODEL`) → Groq (`GROQ_MODEL`) |
+| Embeddings | Ollama `nomic-embed-text` **or** Gemini `gemini-embedding-001`, chosen by `AI_EMBEDDING_PROVIDER` |
+| Image understanding | Ollama `llava:7b` only |
+
+- Gemini is tried when Ollama is unavailable (connection failure, timeout or server error) before any output is produced. On hosts without Ollama, `AI_SKIP_OLLAMA=true` starts directly at Gemini.
+- Groq is a last resort, used when both Gemini models fail with a temporary error (5xx or 429 quota), or immediately when Gemini rejects the server's region (`400 FAILED_PRECONDITION: User location is not supported`).
+- Embeddings have **no** automatic fallback: the configured provider must work.
+
 ### 🖼️ Image Chat
-- Attach images to conversations
-- Paste images directly into the chat
-- Drag and drop images
-- Preview attached images
-- Ask questions about images
-- Supports image + text conversations
-- Uses LLaVA for vision processing
+
+- Attach, paste or drag and drop images into the chat
+- Ask questions about images, optionally together with document context
+- Uses a local Ollama vision model (LLaVA), so image chat needs Ollama running
+
 ### 🔐 Authentication
-- JWT authentication
-- Google OAuth
+
+- JWT authentication and Google sign-in
 - Protected API routes
-- User-specific documents and chats
-- Ownership validation for document operations
+- User-specific documents and chats, with ownership checks on every document operation
+- Profile update, password change and account deletion
+
 ### 🗂️ Document Index Management
-- Provider-specific FAISS indexes
-- Ollama and Gemini indexes remain isolated
-- Manual document re-indexing
-- Atomic vector-store rebuilds
-- Existing valid indexes are preserved if a rebuild fails
+
+- Provider-specific FAISS indexes (Ollama and Gemini indexes never mixed)
+- Chunk embeddings saved in MongoDB, so indexes can be rebuilt without calling the embedding API again
+- Automatic index recovery on startup (for hosts like Render Free whose disk is wiped on restart)
+- Manual re-index from Settings
+- Atomic index rebuilds: an existing valid index is kept if a rebuild fails
+
 ### 💬 Chat Experience
+
 - Persistent chat history
 - Document-scoped conversations
-- Copy responses
-- Edit and regenerate messages
-- Voice input support
+- Copy, edit and regenerate messages
+- Voice input
 - Image attachments
-- Source citations
+- Clickable source citations
+
 ### 🎨 Responsive UI
-- Responsive dashboard
+
+- Responsive dashboard and chat
 - Mobile navigation drawer
 - Document search
 - Dark/light theme
-- Responsive chat interface
-- Clean document management UI
+
 ---
+
 ## 🏗️ Architecture
+
 ```text
                          ┌──────────────────────┐
                          │       Frontend       │
                          │   React + Vite       │
-                         │   Tailwind CSS        │
+                         │   Tailwind CSS       │
                          └──────────┬───────────┘
                                     │
                               HTTP / SSE
@@ -110,68 +117,70 @@ When configured for Ollama, the application can fall back to Gemini if Ollama is
       └─────────────┘       └──────┬──────┘       └──────────────┘
                                    │
                                    ▼
-                            ┌─────────────┐
-                            │  MongoDB    │
-                            │ Metadata +  │
-                            │ extracted   │
-                            │ content     │
-                            └──────┬──────┘
-                                   │
+                       ┌───────────────────────┐
+                       │        MongoDB        │
+                       │ Users, documents,     │
+                       │ chunks + embeddings,  │
+                       │ chats                 │
+                       └───────────┬───────────┘
+                                   │ rebuilds
                                    ▼
                             ┌─────────────┐
                             │    FAISS    │
-                            │  Vector DB  │
-                            └──────┬──────┘
-                                   │
-                                   ▼
-                         ┌────────────────────┐
-                         │   AI Provider      │
-                         │ Ollama / Gemini    │
-                         └────────────────────┘
+                            │ (per user)  │
+                            └─────────────┘
 
-For detailed technical architecture, see ARCHITECTURE.md⁠￼.
+            AI providers: Ollama → Gemini → Groq (text)
+                          Ollama or Gemini (embeddings)
+                          Ollama LLaVA (images)
+```
 
-⸻
+For detailed technical architecture, see [ARCHITECTURE.md](ARCHITECTURE.md).
 
-🧩 Tech Stack
+---
 
-Layer	Technologies
-Frontend	React, Vite, Tailwind CSS
-Routing	React Router
-HTTP	Axios
-UI Animation	Framer Motion
-Backend	Node.js, Express
-Database	MongoDB, Mongoose
-Authentication	JWT, Google OAuth
-RAG	LangChain, FAISS
-Local AI	Ollama
-Cloud AI	Google Gemini
-Embeddings	nomic-embed-text, gemini-embedding-001
-Vision	LLaVA
-Streaming	Server-Sent Events (SSE)
-Frontend Deployment	Vercel
-Backend Deployment	Render
+## 🧩 Tech Stack
 
-⸻
+| Layer | Technologies |
+|---|---|
+| Frontend | React, Vite, Tailwind CSS |
+| Routing | React Router |
+| HTTP | Axios |
+| UI Animation | Framer Motion |
+| Backend | Node.js, Express |
+| Database | MongoDB, Mongoose |
+| Authentication | JWT, Google OAuth |
+| RAG | LangChain, FAISS |
+| Local AI | Ollama |
+| Cloud AI | Google Gemini, Groq (fallback) |
+| Embeddings | nomic-embed-text, gemini-embedding-001 |
+| Vision | LLaVA (via Ollama) |
+| Streaming | Server-Sent Events (SSE) |
+| Tests | Node.js test runner, mongodb-memory-server |
+| Frontend Deployment | Vercel |
+| Backend Deployment | Render |
 
-🔄 RAG Pipeline
+---
 
+## 🔄 RAG Pipeline
+
+```text
 Document Upload
       │
       ▼
 File Validation
       │
       ▼
-Text Extraction
-      │
-      ▼
-Page / Metadata Preservation
+Text Extraction (page-aware)
       │
       ▼
 Text Chunking
       │
       ▼
 Embedding Generation
+      │
+      ▼
+Chunks + Embeddings saved to MongoDB
       │
       ▼
 FAISS Vector Store
@@ -189,273 +198,278 @@ Similarity Search
 Relevance Filtering
       │
       ▼
-Relevant Chunks
-      │
-      ▼
 Context Construction
       │
       ▼
 AI Generation
       │
       ▼
-Answer + Sources
+Answer + Sources (narrowed to the chunks the model used)
+```
 
-⸻
+---
 
-📁 Project Structure
+## 📁 Project Structure
 
+```text
 DocuMind-AI/
 │
 ├── Backend/
-│   ├── controllers/
-│   ├── middleware/
-│   ├── models/
-│   ├── routes/
-│   ├── services/
-│   ├── utils/
-│   ├── uploads/
-│   ├── vectorstore/
+│   ├── controllers/     # Request handlers (auth, chat, documents, user)
+│   ├── middleware/      # JWT authentication
+│   ├── models/          # User, PDF, Chunk, Chat
+│   ├── routes/          # API routes
+│   ├── scripts/         # migrateEmbeddings.js (one-off maintenance)
+│   ├── services/        # AI providers, embeddings, user deletion
+│   ├── tests/           # Offline backend tests (npm test)
+│   ├── utils/           # Text extraction, RAG, vision
+│   ├── uploads/         # Uploaded files (not committed)
+│   ├── vectorstore/     # FAISS indexes (not committed)
 │   ├── server.js
 │   └── package.json
 │
 ├── Frontend/
 │   ├── src/
 │   │   ├── components/
+│   │   ├── context/
+│   │   ├── hooks/
+│   │   ├── layouts/
 │   │   ├── pages/
 │   │   ├── services/
+│   │   ├── utils/
 │   │   └── App.jsx
-│   ├── public/
 │   └── package.json
 │
 ├── ARCHITECTURE.md
 ├── TODO.md
 ├── README.md
 └── .gitignore
+```
 
-⸻
+---
 
-⚙️ Local Setup
+## ⚙️ Local Setup
 
-1. Clone the repository
+### 1. Clone the repository
 
+```bash
 git clone https://github.com/Soumya-xo/DocuMind-AI.git
 cd DocuMind-AI
+```
 
-2. Install dependencies
+### 2. Install dependencies
 
+```bash
 cd Backend
 npm install
 cd ../Frontend
 npm install
+```
 
-3. Configure environment variables
+### 3. Configure environment variables
 
-Create:
+Copy the examples and fill in real values:
 
-Backend/.env
-Frontend/.env
+```bash
+cp Backend/.env.example Backend/.env
+cp Frontend/.env.example Frontend/.env
+```
 
-Backend
+**Backend** (minimum for local development with Ollama):
 
+```env
+PORT=5001
 MONGODB_URI=your_mongodb_connection_string
 JWT_SECRET=your_jwt_secret
-PORT=5001
 GOOGLE_CLIENT_ID=your_google_client_id
-GOOGLE_CLIENT_SECRET=your_google_client_secret
 AI_EMBEDDING_PROVIDER=ollama
-GEMINI_API_KEY=your_gemini_api_key
-GEMINI_MODEL=your_gemini_model
-GEMINI_EMBEDDING_MODEL=gemini-embedding-001
+```
 
-Frontend
+Optional: `GEMINI_API_KEY`, `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`, `GROQ_API_KEY`, `GROQ_MODEL`, `AI_SKIP_OLLAMA` and a few advanced settings. Each one is explained in [`Backend/.env.example`](Backend/.env.example).
 
+**Frontend:**
+
+```env
 VITE_API_URL=http://localhost:5001
 VITE_GOOGLE_CLIENT_ID=your_google_client_id
+```
 
-Never commit .env files or API keys to GitHub.
+> **Tip:** use a separate database for local development (for example, change the database name at the end of `MONGODB_URI` to `documind-dev`) so local testing never touches production data.
 
-⸻
+Never commit `.env` files or API keys to GitHub.
 
-🦙 Ollama Setup
+---
 
-Install and run Ollama locally, then pull the required models:
+## 🦙 Ollama Setup
 
+Install and run [Ollama](https://ollama.com), then pull the models:
+
+```bash
 ollama pull llama3.2
 ollama pull nomic-embed-text
 ollama pull llava:7b
+```
 
-Make sure Ollama is running before starting the backend.
+Make sure Ollama is running before starting the backend. You can check with:
 
-The local application uses:
+```bash
+curl http://127.0.0.1:11434/api/version
+```
 
-Ollama
-├── llama3.2
-├── nomic-embed-text
-└── llava:7b
+---
 
-⸻
+## ▶️ Run Locally
 
-▶️ Run Locally
+**Backend** (http://localhost:5001):
 
-Start Backend
-
+```bash
 cd Backend
+npm run dev      # auto-restarts on changes (nodemon)
+# or
 npm start
+```
 
-Backend runs on:
+**Frontend** (http://localhost:3000), in another terminal:
 
-http://localhost:5001
-
-Start Frontend
-
-In another terminal:
-
+```bash
 cd Frontend
 npm run dev
+```
 
-Frontend runs on:
+---
 
-http://localhost:3000
+## 🧪 Tests
 
-⸻
+Backend tests run fully offline: they use an in-memory MongoDB and fake AI providers, so they need no API keys and never touch real data.
 
-🔎 Re-index Documents
+```bash
+cd Backend
+npm test
+```
 
-If the embedding provider or vector index needs to be rebuilt, use the Re-index Documents option from:
+Frontend production build check:
 
-Settings → Document Index → Re-index Documents
+```bash
+cd Frontend
+npm run build
+```
 
-The backend rebuilds the active provider’s vector index from document data stored in MongoDB.
+---
 
-⸻
+## 🔎 Re-index Documents
 
-🔐 Security
+To rebuild your search index, open:
 
-DocuMind AI implements several security measures:
+**Settings → Document Index → Re-index documents**
 
-* JWT-protected API routes
-* Google OAuth authentication
-* User-level document isolation
-* Document ownership validation
-* Chat ownership validation
-* Provider-specific vector-store isolation
-* Environment-based secret management
-* CORS origin restrictions
-* No secrets exposed to the frontend
+The backend rebuilds the active provider's FAISS index from the chunk embeddings saved in MongoDB. It does not call the embedding API. Documents that don't have saved embeddings yet are reported as waiting to be embedded.
 
-⸻
+### Embedding migration (maintenance)
 
-☁️ Deployment
+Documents uploaded before embeddings were saved to MongoDB can be embedded with a one-off script. Always start with a dry run, which makes no API calls and writes nothing:
 
-Frontend
+```bash
+cd Backend
+npm run migrate:embeddings -- --dry-run
+```
 
-The React frontend is deployed on Vercel.
+A real run requires `--yes`. See the usage notes at the top of `Backend/scripts/migrateEmbeddings.js`.
 
-Vercel
-   │
-   ▼
-React + Vite Frontend
+---
 
-Backend
+## 🔐 Security
 
-The Node.js backend is deployed on Render.
+- JWT-protected API routes
+- Google sign-in tokens verified on the server
+- User-level document isolation and ownership checks
+- Provider-specific vector-store isolation
+- Environment-based secret management
+- Secrets redacted from saved and logged embedding errors
+- CORS origin restrictions
+- No secrets exposed to the frontend
 
-Render
-   │
-   ▼
-Node.js + Express API
-   │
-   ├── MongoDB
-   └── Gemini API
+---
 
-Production AI
+## ☁️ Deployment
 
-Production uses Gemini for:
+| Part | Host |
+|---|---|
+| Frontend (React + Vite) | Vercel |
+| Backend (Node.js + Express) | Render |
+| Database | MongoDB Atlas |
 
-Text Generation
-       +
-Embeddings
+Recommended backend settings on a host without Ollama (such as Render):
 
-Local development uses Ollama instead.
+```env
+AI_SKIP_OLLAMA=true
+AI_EMBEDDING_PROVIDER=gemini
+GEMINI_API_KEY=...
+GROQ_API_KEY=...   # recommended: chat fallback if Gemini is unavailable
+```
 
-⸻
+Image chat is not available on hosts without Ollama.
 
-⚠️ Production Storage Note
+### ⚠️ Known deployment limitations
 
-The current portfolio deployment uses Render’s free service.
+- **Gemini region restrictions.** Gemini can reject requests from some server regions with `400 FAILED_PRECONDITION: User location is not supported`. Chat answers then fall back to Groq (if `GROQ_API_KEY` is set), but **embeddings have no fallback**, so uploads fail with that error while `AI_EMBEDDING_PROVIDER=gemini`.
+- **Ephemeral disk on Render Free.** Uploaded original files and FAISS indexes are lost on restart or redeploy. FAISS indexes are rebuilt automatically on startup from the embeddings saved in MongoDB. Original files (for viewing and downloading) are not; persistent object storage (e.g. S3-compatible) would be needed for that.
 
-Render’s free filesystem is ephemeral, so uploaded original files stored locally may disappear after a service restart or redeployment.
+---
 
-Extracted document content is also stored in MongoDB, allowing the RAG index to be rebuilt when necessary.
+## 📌 Current Status
 
-For a production-scale deployment, original files should be moved to persistent object storage such as S3-compatible storage or another managed storage provider.
+- ✅ Multi-format document upload with per-file error reasons
+- ✅ PDF page-aware extraction
+- ✅ Semantic RAG search with relevance filtering
+- ✅ FAISS vector storage, rebuilt from saved embeddings
+- ✅ Per-document and multi-document chat
+- ✅ Clickable source citations, narrowed to the chunks used
+- ✅ Streaming AI responses
+- ✅ Ollama local AI
+- ✅ Gemini and Groq cloud fallback
+- ✅ Multiple embedding providers
+- ✅ Image understanding (LLaVA, local)
+- ✅ JWT authentication and Google sign-in
+- ✅ Persistent chat history
+- ✅ Document re-indexing and automatic index recovery
+- ✅ Offline backend test suite
+- ✅ Responsive UI
+- ✅ Vercel + Render deployment
 
-⸻
+---
 
-📌 Current Status
+## 🛣️ Future Improvements
 
-DocuMind AI currently supports:
+See [TODO.md](TODO.md). Highlights:
 
-* ✅ Multi-format document upload
-* ✅ PDF page-aware extraction
-* ✅ Semantic RAG search
-* ✅ FAISS vector storage
-* ✅ Per-document chat
-* ✅ Multi-document chat
-* ✅ Source citations
-* ✅ Clickable citations
-* ✅ Streaming AI responses
-* ✅ Ollama local AI
-* ✅ Gemini production AI
-* ✅ AI provider fallback
-* ✅ Multiple embedding providers
-* ✅ Image understanding
-* ✅ LLaVA vision
-* ✅ JWT authentication
-* ✅ Google OAuth
-* ✅ Persistent chat history
-* ✅ Document re-indexing
-* ✅ Atomic vector-store rebuilding
-* ✅ Responsive UI
-* ✅ Vercel + Render deployment
+- Hybrid keyword + semantic search
+- Cross-encoder / LLM reranking
+- Automated RAG evaluation and benchmarks
+- OCR for scanned documents
+- Better table and image extraction
+- Conversation memory
+- Persistent object storage for original files
+- Dockerized deployment
 
-⸻
+---
 
-🛣️ Future Improvements
+## 📖 Documentation
 
-Potential future improvements include:
+- [README.md](README.md): project overview, features, setup and usage
+- [ARCHITECTURE.md](ARCHITECTURE.md): detailed technical architecture
+- [TODO.md](TODO.md): future improvements and roadmap
+- [Backend/.env.example](Backend/.env.example): every backend setting, explained
 
-* Hybrid keyword + semantic search
-* Cross-encoder / LLM reranking
-* Automated RAG evaluation and benchmarks
-* OCR for scanned documents
-* Better table and image extraction
-* Conversation memory
-* Document tagging and filtering
-* Persistent object storage
-* Dockerized deployment
-* Advanced analytics
-* Improved scalability and caching
-* Team workspaces and collaboration
+---
 
-⸻
+## 👨‍💻 Author
 
-📖 Documentation
-
-* README.md⁠￼ — Project overview, features, setup and usage
-* ARCHITECTURE.md⁠￼ — Detailed technical architecture
-* TODO.md⁠￼ — Future improvements and roadmap
-
-⸻
-
-👨‍💻 Author
-
-Soumya Ranjan Nayak
+**Soumya Ranjan Nayak**
 
 Built as a full-stack AI/RAG project to explore document intelligence, retrieval systems, AI provider abstraction, and production deployment.
 
-⸻
+---
 
-📄 License
+## 📄 License
 
 This project is intended primarily as a portfolio and learning project.
