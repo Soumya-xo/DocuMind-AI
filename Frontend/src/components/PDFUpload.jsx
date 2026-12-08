@@ -6,6 +6,8 @@ const PDFUpload = ({ onUploadSuccess }) => {
   const [files, setFiles] = useState([]);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState("");
+  // Per-file reasons from the backend's `errors` array (e.g. "file.pdf: ...").
+  const [errorDetails, setErrorDetails] = useState([]);
   const [dragOver, setDragOver] = useState(false);
   const inputRef = useRef(null);
 
@@ -16,6 +18,7 @@ const PDFUpload = ({ onUploadSuccess }) => {
 
   const validateAndSetFiles = (selected) => {
     setError("");
+    setErrorDetails([]);
 
     const validFiles = [];
     const errors = [];
@@ -62,6 +65,7 @@ const PDFUpload = ({ onUploadSuccess }) => {
 
     setUploading(true);
     setError("");
+    setErrorDetails([]);
 
     try {
       const formData = new FormData();
@@ -84,6 +88,19 @@ const PDFUpload = ({ onUploadSuccess }) => {
         err.response?.data?.message || "Upload failed. Please try again.";
 
       setError(msg);
+
+      // Keep only non-empty strings, cap count and length so a huge or
+      // malformed response can't flood the UI. Rendered as plain text
+      // (React escapes it), never as HTML.
+      const details = err.response?.data?.errors;
+      setErrorDetails(
+        Array.isArray(details)
+          ? details
+              .filter((d) => typeof d === "string" && d.trim())
+              .slice(0, 10)
+              .map((d) => (d.length > 300 ? `${d.slice(0, 300)}…` : d))
+          : [],
+      );
     } finally {
       setUploading(false);
     }
@@ -178,9 +195,16 @@ const PDFUpload = ({ onUploadSuccess }) => {
       )}
 
       {error && (
-        <p className="mt-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-500/10 rounded-xl px-3 py-2">
-          {error}
-        </p>
+        <div className="mt-2 text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-500/10 rounded-xl px-3 py-2">
+          <p>{error}</p>
+          {errorDetails.length > 0 && (
+            <ul className="mt-1 list-disc pl-4 space-y-0.5 break-words">
+              {errorDetails.map((detail, i) => (
+                <li key={i}>{detail}</li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       <button
