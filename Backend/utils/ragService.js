@@ -974,32 +974,46 @@ ${doc.pageContent}
 // back to the unfiltered set, so it's worth recognizing more variants.
 const CHUNKS_USED_MARKER_RE = /^\**CHUNKS[_\s]*USED\**\s*:\s*(.*)$/i;
 
-// Parses a single line as the marker, returning the referenced chunk
-// numbers (empty Set for "none"), or null if the line isn't the marker at
-// all (so the caller knows to treat it as ordinary answer text).
+// The "used chunk numbers" value has three distinct meanings, and they must
+// stay distinct (conflating the first two once showed every retrieved page
+// as a citation on a "the documents don't contain that" answer):
+//   empty Set     → model explicitly wrote "CHUNKS_USED: none" → no citations
+//   non-empty Set → model named chunk numbers → narrow to those
+//   null          → unknown (marker missing or unreadable) → fall back to
+//                   the full relevance-filtered set, as before
+//
+// Parses a single line as the marker. Returns null if the line isn't the
+// marker at all (so the caller treats it as ordinary answer text);
+// otherwise { usedChunkNumbers } with one of the three values above.
 const parseChunksUsedLine = (line) => {
   const match = line.trim().match(CHUNKS_USED_MARKER_RE);
 
   if (!match) return null;
 
-  const value = match[1].trim();
+  // Strip bold markers left in the value when the model bolds the label
+  // with the colon inside it ("**CHUNKS_USED:** none").
+  const value = match[1].replace(/^\*+|\*+$/g, "").trim();
 
-  if (!value || /^none$/i.test(value)) return new Set();
+  if (/^none$/i.test(value)) return { usedChunkNumbers: new Set() };
 
-  return new Set(
+  const numbers = new Set(
     value
       .split(",")
       .map((s) => parseInt(s.trim(), 10))
       .filter((n) => Number.isInteger(n)),
   );
+
+  // Empty or garbled value (e.g. "CHUNKS_USED:" or "Chunk 1, Chunk 3"):
+  // recognised as the marker (so it's still hidden), but meaning unknown.
+  return { usedChunkNumbers: numbers.size > 0 ? numbers : null };
 };
 
 // Strips the trailing CHUNKS_USED marker line out of a complete (non
 // -streamed) answer and returns the chunk numbers it named. Tolerates
 // trailing blank lines after the marker. If the model didn't include a
-// (parseable) marker at all, returns the answer unchanged with an empty
-// set — narrowSources then falls back to the full relevance-filtered set,
-// so a non-compliant response never behaves worse than before this fix.
+// marker at all, returns the answer unchanged with usedChunkNumbers = null
+// (unknown) — narrowSources then falls back to the full relevance-filtered
+// set, so a non-compliant response never behaves worse than before.
 const extractChunksUsedMarker = (rawAnswer) => {
   const lines = rawAnswer.split("\n");
 
@@ -1008,27 +1022,35 @@ const extractChunksUsedMarker = (rawAnswer) => {
 
     if (trimmedLine === "") continue;
 
-    const usedChunkNumbers = parseChunksUsedLine(trimmedLine);
+    const parsed = parseChunksUsedLine(trimmedLine);
 
-    if (usedChunkNumbers) {
+    if (parsed) {
       return {
         cleanedAnswer: lines.slice(0, i).join("\n").trim(),
-        usedChunkNumbers,
+        usedChunkNumbers: parsed.usedChunkNumbers,
       };
     }
 
     break;
   }
 
-  return { cleanedAnswer: rawAnswer.trim(), usedChunkNumbers: new Set() };
+  return { cleanedAnswer: rawAnswer.trim(), usedChunkNumbers: null };
 };
 
 // Builds the final sources/sourcePDFs from the chunk numbers the model
-// actually claimed to use, falling back to the full relevance-filtered set
-// when none were named (no marker, "none", or an empty/garbled value).
+// actually claimed to use:
+//   - explicit "none" (empty Set) → no citations at all
+//   - unknown (null: no marker, or an empty/garbled value) → full
+//     relevance-filtered set (fallback)
+//   - named numbers → only those chunks; if none of them match a real
+//     chunk, fall back to the full set
 const narrowSources = (usedChunkNumbers, chunkMap, fallbackSourcePDFs, fallbackSources) => {
-  if (!usedChunkNumbers || usedChunkNumbers.size === 0) {
+  if (!usedChunkNumbers) {
     return { sourcePDFs: fallbackSourcePDFs, sources: fallbackSources };
+  }
+
+  if (usedChunkNumbers.size === 0) {
+    return { sourcePDFs: [], sources: [] };
   }
 
   const usedChunks = chunkMap.filter((c) => usedChunkNumbers.has(c.chunkNumber));
@@ -1181,6 +1203,72 @@ export const queryVectorStore = async (userId, question, selectedDocIds = []) =>
   }
 };
 
+// The model's mandatory trailing "CHUNKS_USED: ..." marker (see
+// buildGroundedPrompt) must never reach the visible stream. Since tokens
+// don't arrive on line boundaries, buffer only up to the last completed
+// line: a line is safe to yield the moment its own newline arrives
+// (nothing before the true final line can be the marker, since the prompt
+// requires it to be the very last line), while anything still pending when
+// the stream ends is the candidate marker line itself.
+//
+// Yields { type: "chunk", text } for visible text, then exactly one final
+// { type: "marker", usedChunkNumbers } (null = unknown; see
+// parseChunksUsedLine for the three meanings).
+async function* splitStreamedChunksUsedMarker(textStream) {
+  let pending = "";
+  let usedChunkNumbers = null;
+  let markerFound = false;
+
+  for await (const text of textStream) {
+    pending += text;
+
+    let newlineIndex;
+    while ((newlineIndex = pending.indexOf("\n")) !== -1) {
+      const line = pending.slice(0, newlineIndex + 1);
+      pending = pending.slice(newlineIndex + 1);
+
+      if (!markerFound) {
+        const parsed = parseChunksUsedLine(line.trim());
+
+        if (parsed) {
+          usedChunkNumbers = parsed.usedChunkNumbers;
+          markerFound = true;
+          continue; // swallow the marker line — never yielded
+        }
+      }
+
+      yield { type: "chunk", text: line };
+    }
+  }
+
+  // Whatever's left has no trailing newline — normally the marker itself
+  // (the model's last line, with the stream ending right after it).
+  if (pending) {
+    if (!markerFound) {
+      const parsed = parseChunksUsedLine(pending.trim());
+
+      if (parsed) {
+        usedChunkNumbers = parsed.usedChunkNumbers;
+        markerFound = true;
+      }
+    }
+
+    if (!markerFound) {
+      yield { type: "chunk", text: pending };
+    }
+  }
+
+  yield { type: "marker", usedChunkNumbers };
+}
+
+// Exposed only so tests can exercise citation narrowing offline, without an
+// LLM. Not part of the module's public API.
+export const __testing = {
+  extractChunksUsedMarker,
+  splitStreamedChunksUsedMarker,
+  narrowSources,
+};
+
 /**
  * Streaming counterpart to queryVectorStore, used by the SSE chat endpoint.
  * Same retrieval, same prompts, same grounding rules — the only difference
@@ -1231,53 +1319,15 @@ export async function* streamAnswer(userId, question, selectedDocIds = []) {
     return;
   }
 
-  // The model's mandatory trailing "CHUNKS_USED: ..." marker (see
-  // buildGroundedPrompt) must never reach the visible stream. Since tokens
-  // don't arrive on line boundaries, buffer only up to the last completed
-  // line: a line is safe to yield the moment its own newline arrives
-  // (nothing before the true final line can be the marker, since the
-  // prompt requires it to be the very last line), while anything still
-  // pending when the stream ends is the candidate marker line itself.
-  let pending = "";
-  let usedChunkNumbers = new Set();
-  let markerFound = false;
+  let usedChunkNumbers = null;
 
-  for await (const text of streamText(buildGroundedPrompt(context, question))) {
-    pending += text;
-
-    let newlineIndex;
-    while ((newlineIndex = pending.indexOf("\n")) !== -1) {
-      const line = pending.slice(0, newlineIndex + 1);
-      pending = pending.slice(newlineIndex + 1);
-
-      if (!markerFound) {
-        const parsed = parseChunksUsedLine(line.trim());
-
-        if (parsed) {
-          usedChunkNumbers = parsed;
-          markerFound = true;
-          continue; // swallow the marker line — never yielded
-        }
-      }
-
-      yield { type: "chunk", text: line };
-    }
-  }
-
-  // Whatever's left has no trailing newline — normally the marker itself
-  // (the model's last line, with the stream ending right after it).
-  if (pending) {
-    if (!markerFound) {
-      const parsed = parseChunksUsedLine(pending.trim());
-
-      if (parsed) {
-        usedChunkNumbers = parsed;
-        markerFound = true;
-      }
-    }
-
-    if (!markerFound) {
-      yield { type: "chunk", text: pending };
+  for await (const event of splitStreamedChunksUsedMarker(
+    streamText(buildGroundedPrompt(context, question)),
+  )) {
+    if (event.type === "chunk") {
+      yield event;
+    } else {
+      usedChunkNumbers = event.usedChunkNumbers;
     }
   }
 
