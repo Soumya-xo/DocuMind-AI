@@ -1,12 +1,16 @@
 # DocuMind AI — Architecture
+
 ## 1. Architecture Overview
+
 DocuMind AI is a full-stack AI document assistant built around a Retrieval-Augmented Generation (RAG) architecture.
+
 The system supports document upload, text extraction, embeddings, vector search, AI-powered question answering, source citations, per-document chat, image understanding, and streaming responses.
+
 ```text
                          ┌──────────────────────┐
                          │       Frontend       │
                          │   React + Vite       │
-                         │   Tailwind CSS        │
+                         │   Tailwind CSS       │
                          └──────────┬───────────┘
                                     │
                               HTTP / SSE
@@ -22,416 +26,401 @@ The system supports document upload, text extraction, embeddings, vector search,
              ▼                      ▼                      ▼
       ┌─────────────┐       ┌─────────────┐       ┌──────────────┐
       │    Auth     │       │  Document   │       │     Chat     │
-      │ JWT / OAuth │       │  Pipeline   │       │   /ask       │
+      │ JWT / OAuth │       │  Pipeline   │       │ /ask-stream  │
       └─────────────┘       └──────┬──────┘       └──────┬───────┘
                                    │                      │
                                    ▼                      ▼
-                            ┌─────────────┐       ┌──────────────┐
-                            │  MongoDB    │       │ RAG Pipeline │
-                            │ Metadata +  │       │ Retrieval +  │
-                            │ extracted   │       │ Generation   │
-                            │ content     │       └──────┬───────┘
-                            └─────────────┘              │
-                                                        ▼
-                                             ┌────────────────────┐
-                                             │   AI Provider      │
-                                             │ Ollama → Gemini    │
-                                             └────────────────────┘
+                       ┌───────────────────────┐  ┌──────────────┐
+                       │        MongoDB        │  │ RAG Pipeline │
+                       │ documents, chunks +   │  │ Retrieval +  │
+                       │ embeddings, chats     │  │ Generation   │
+                       └───────────────────────┘  └──────┬───────┘
+                                                         │
+                                                         ▼
+                                             ┌──────────────────────┐
+                                             │     AI Providers     │
+                                             │ Ollama → Gemini →    │
+                                             │ Groq                 │
+                                             └──────────────────────┘
+```
 
-⸻
+---
 
-2. Technology Stack
+## 2. Technology Stack
 
-Frontend
+**Frontend:** React, Vite, Tailwind CSS, React Router, Axios, Framer Motion
 
-* React
-* Vite
-* Tailwind CSS
-* React Router
-* Axios
-* Framer Motion
+**Backend:** Node.js, Express, Mongoose, JWT authentication, Google OAuth (`google-auth-library`), Multer for uploads
 
-Backend
+**AI / RAG:** LangChain, FAISS (`faiss-node`), Ollama (`llama3.2`, `nomic-embed-text`, `llava:7b`), Gemini API (`@google/genai`), Groq (`groq-sdk`, fallback only)
 
-* Node.js
-* Express
-* Mongoose
-* JWT Authentication
-* Google OAuth
+**Database:** MongoDB
 
-AI / RAG
+**Testing:** Node.js built-in test runner, `mongodb-memory-server`
 
-* LangChain
-* FAISS
-* Ollama
-* Gemini API
-* LLaVA for image understanding
-* nomic-embed-text
-* gemini-embedding-001
+**Deployment:** Vercel (frontend), Render (backend), MongoDB Atlas (database)
 
-Database
+---
 
-* MongoDB
+## 3. Backend Architecture
 
-Deployment
-
-* Vercel — Frontend
-* Render — Backend
-* MongoDB — Database
-
-⸻
-
-3. Backend Architecture
-
-The backend follows a layered structure:
-
+```text
 Backend/
 ├── controllers/
-│   ├── authController.js
-│   ├── chatController.js
-│   └── pdfController.js
+│   ├── authController.js       # register, login, Google sign-in
+│   ├── chatController.js       # ask, ask-stream (SSE), ask-image, history
+│   ├── pdfController.js        # upload, list, view, download, delete, reindex
+│   └── userController.js       # profile, password, account deletion
 │
-├── routes/
-│   ├── authRoutes.js
-│   ├── chatRoutes.js
-│   └── pdfRoutes.js
+├── middleware/
+│   └── authMiddleware.js       # JWT verification (protect)
 │
 ├── models/
 │   ├── User.js
-│   ├── PDF.js
+│   ├── PDF.js                  # document metadata, extracted text, pages, embedding status
+│   ├── Chunk.js                # chunk text, metadata and saved embedding vector
 │   └── Chat.js
 │
+├── routes/
+│   ├── authRoutes.js           # /api/auth
+│   ├── pdfRoutes.js            # /api/pdf
+│   ├── chatRoutes.js           # /api/chat
+│   └── userRoutes.js           # /api/user
+│
 ├── services/
-│   ├── aiProvider.js
-│   └── embeddingProvider.js
+│   ├── aiProvider.js           # text generation: Ollama → Gemini → Groq
+│   ├── embeddingProvider.js    # embeddings: Ollama or Gemini
+│   └── userService.js          # delete a user and all their data
 │
 ├── utils/
-│   ├── fileExtractor.js
-│   └── ragService.js
+│   ├── fileExtractor.js        # PDF/DOCX/TXT/MD/CSV/XLSX text extraction
+│   ├── ragService.js           # chunking, indexing, retrieval, citations, recovery
+│   └── visionService.js        # image questions (Ollama LLaVA)
 │
+├── scripts/
+│   └── migrateEmbeddings.js    # one-off: embed documents uploaded before embeddings were saved
+│
+├── tests/                      # offline tests (npm test)
 └── server.js
+```
 
-Responsibility
+**Responsibilities**
 
-* Routes — Define API endpoints.
-* Controllers — Handle requests and responses.
-* Models — Define MongoDB schemas.
-* Services — Handle AI and embedding providers.
-* Utilities — Handle extraction, chunking, retrieval and vector operations.
-* Middleware — Handles authentication and request protection.
+- **Routes:** define API endpoints.
+- **Middleware:** authenticate requests.
+- **Controllers:** handle requests and responses.
+- **Models:** define MongoDB schemas.
+- **Services:** choose and call AI and embedding providers; user data deletion.
+- **Utilities:** extraction, chunking, retrieval, citations and vector-store operations.
 
-⸻
+---
 
-4. Document Ingestion Pipeline
+## 4. Document Ingestion Pipeline
 
-When a user uploads a document:
+When a user uploads a document (`POST /api/pdf/upload`):
 
+```text
 Upload
   │
   ▼
-Authentication
+Authentication (JWT)
   │
   ▼
-File Validation
+File Validation (type, max 10 MB, max 10 files)
   │
   ▼
 Text Extraction
-  │
-  ├── PDF
-  ├── DOCX
-  ├── TXT
-  ├── Markdown
-  ├── CSV
-  └── XLSX
+  │  PDF · DOCX · TXT · Markdown · CSV · XLSX
+  ▼
+Readable-text check (files with little or no text are rejected)
   │
   ▼
-Page / Content Metadata
+PDF record saved to MongoDB (text + per-page text)
   │
   ▼
-Text Chunking
+Text Chunking (1,000 characters, 200 overlap)
   │
   ▼
-Embedding Generation
-  │
-  ├── Ollama
-  │
-  └── Gemini
+Embedding Generation (active provider: Ollama or Gemini)
   │
   ▼
-FAISS Vector Store
+Chunks + embeddings saved to MongoDB (Chunk collection)
   │
   ▼
-MongoDB Document Metadata
+FAISS index updated
+```
 
-For PDFs, page information is preserved during extraction so retrieved chunks can later be connected to the correct page.
+If embedding fails (for example, a Gemini quota or region error), the document record is kept with `embedding.status = "failed"` so it can be embedded later without re-uploading. The uploaded file is removed.
 
-Each chunk stores metadata such as:
+The response reports each file separately:
 
-documentId
+- At least one file succeeded: `201` with `files` and, if any failed, an `errors` array.
+- Every file failed: `400` with `message: "No files were processed successfully."` and an `errors` array such as `"report.pdf: <reason>"`. The upload panel shows each reason under the error message.
+
+Each chunk keeps metadata used for filtering and citations:
+
+```text
+pdfId (documentId)
 fileName
-pageNumber
+pageNumber   (null for formats without real pages)
 chunkIndex
+```
 
-This metadata is used for filtering and source citations.
+---
 
-⸻
+## 5. RAG Query Pipeline
 
-5. RAG Query Pipeline
+When a user asks a question (`POST /api/chat/ask-stream`, or `/ask` for a non-streamed answer):
 
-When a user asks a question:
-
+```text
 User Question
       │
       ▼
 Authentication
       │
       ▼
-Document Scope
-      │
-      ├── All Documents
-      │
-      └── Selected Documents
+Document Scope (All Documents or selected documents)
       │
       ▼
 Query Embedding
       │
       ▼
-FAISS Similarity Search
+FAISS Similarity Search (over-fetched candidate pool)
+      │
+      ▼
+Document filter (selected documents only)
       │
       ▼
 Relevance Filtering
       │
       ▼
-Relevant Chunks
+Top-K selection + per-page cap
       │
       ▼
-Context Construction
+Context Construction (numbered chunks)
       │
       ▼
-AI Generation
+AI Generation (grounded prompt)
       │
       ▼
-Answer + Sources
+Citation narrowing (CHUNKS_USED marker)
       │
       ▼
-SSE Streaming Response
+Answer + Sources (streamed over SSE)
+```
 
-Retrieval
+### Retrieval
 
-FAISS performs vector similarity search over document chunks.
+- FAISS returns raw L2 distances (lower = more similar).
+- **Relative relevance floor:** a chunk is kept only if its distance is within 15% of the best match for the question (50% for analysis questions containing words such as "compare", "difference" or "summary").
+- **Optional absolute floor:** `RAG_MAX_L2_DISTANCE` drops chunks above a fixed distance. It is off by default.
+- **Top-K:** 8 chunks (20 for analysis questions), with at most 3 chunks from the same page.
+- For document-specific chat, candidates are filtered by `pdfId`, so other documents are never used as context.
+- If nothing passes, the user gets a fixed "couldn't find relevant content" message and no AI call is made.
 
-The system additionally applies relevance filtering instead of blindly using a fixed number of chunks.
+Relevance is relative: when no chunk is truly related to the question, the closest chunks still pass. The grounded prompt therefore tells the model to say when the documents don't contain the answer.
 
-For document-specific chat, retrieved chunks are filtered using their documentId.
+### Citations
 
-This prevents unrelated documents from being used as context.
+Citations are built only from chunks that were actually placed in the context, never from text the model writes. The prompt requires the model to end with a line naming the chunks it used:
 
-⸻
+```text
+CHUNKS_USED: 1,3
+CHUNKS_USED: none
+```
 
-6. AI Provider Architecture
+This line is removed from the visible answer, including while streaming. Citations are then chosen as follows:
 
-DocuMind AI supports two AI environments.
+| Model output | Citations shown |
+|---|---|
+| `CHUNKS_USED: 1,3` | Only chunks 1 and 3 (one per document page) |
+| `CHUNKS_USED: none` | None |
+| Marker missing or unreadable | All retrieved chunks (fallback) |
+| Numbers that match no chunk | All retrieved chunks (fallback) |
 
-                    AI Request
-                        │
-                        ▼
-                 ┌──────────────┐
-                 │ AI Provider   │
-                 └──────┬───────┘
-                        │
-              ┌─────────┴─────────┐
-              │                   │
-              ▼                   ▼
-          Ollama                Gemini
-       Local Development       Production
-              │                   │
-              ▼                   ▼
-         Local Models        Gemini Models
+---
 
-Local Development
+## 6. AI Provider Architecture
 
-Ollama is used for local AI processing.
+Provider choice lives in the services layer. The RAG pipeline and the frontend don't need to know which provider answered.
 
-LLM: llama3.2
-Embeddings: nomic-embed-text
-Vision: llava:7b
+### Text generation (`services/aiProvider.js`)
 
-This allows the application to run AI workloads locally without requiring a cloud API.
+```text
+                 AI Request
+                     │
+                     ▼
+        AI_SKIP_OLLAMA=true? ──yes──┐
+                     │ no           │
+                     ▼              │
+     Ollama (llama3.2, 20 s timeout)│
+          │                         │
+          ├── ok ──► Response       │
+          │                         │
+          └── unavailable* ─────────┤
+                                    ▼
+          Gemini GEMINI_MODEL (up to 3 attempts on temporary errors)
+                     │
+                     ├── ok ──► Response
+                     │
+                     ├── location not supported ─────────────┐
+                     │                                       │
+                     └── still temporary error               │
+                                │                            │
+                                ▼                            │
+               Gemini GEMINI_FALLBACK_MODEL (once)           │
+                                │                            │
+                                ├── ok ──► Response          │
+                                │                            │
+                                └── temporary/location ──────┤
+                                                             ▼
+                                                 Groq GROQ_MODEL (once)
+```
 
-Production
+\* Connection failure, timeout or server error, before any output was produced.
 
-The deployed backend uses Gemini.
+- **Temporary errors:** 5xx / `UNAVAILABLE`, and 429 / `RESOURCE_EXHAUSTED` (quota).
+- **Location error:** `400 FAILED_PRECONDITION` with "User location is not supported". Retrying Gemini can't help from the same region, so it goes straight to Groq.
+- **Other errors** (invalid key, malformed request, unknown model) stop immediately with no fallback. The user sees a generic "AI service is temporarily unavailable" message, and the real cause is logged.
+- **Streaming:** fallback only happens before the first token. Once a provider has started streaming, the answer stays with that provider, so the user never sees a mixed or repeated answer.
 
-Generation:
-Gemini Flash
-Embeddings:
-gemini-embedding-001
+### Embeddings (`services/embeddingProvider.js`)
 
-The provider configuration is environment-based, so the frontend does not need to know which AI provider is being used.
+Chosen by `AI_EMBEDDING_PROVIDER`:
 
-Fallback
+| Value | Model | Notes |
+|---|---|---|
+| `ollama` (default) | `nomic-embed-text` (768 dims) | Local, no API key |
+| `gemini` | `gemini-embedding-001` | Requires `GEMINI_API_KEY`; batches of 100 |
 
-For text generation, Ollama is attempted first when configured.
+There is **no** embedding fallback. Vectors from different providers are incompatible, so silently switching would corrupt the index.
 
-If Ollama is unavailable before generation starts, the system can fall back to Gemini.
+### Image understanding (`utils/visionService.js`)
 
-Ollama
-   │
-   ├── Available ───────► Generate Response
-   │
-   └── Unavailable
-            │
-            ▼
-         Gemini
-            │
-            ▼
-      Generate Response
+Always uses Ollama (`VISION_OLLAMA_MODEL`, default `llava:7b`), with no cloud fallback. Image chat therefore needs a reachable Ollama.
 
-The fallback happens at the provider layer and does not change the RAG pipeline.
+---
 
-⸻
+## 7. Vector Store Architecture
 
-7. Vector Store Architecture
+Vector stores are kept separately for each user and each embedding provider:
 
-Vector stores are maintained separately for each user.
+```text
+Backend/vectorstore/            (or VECTORSTORE_DIR)
+├── user_<id>/                  # Ollama index
+│   ├── faiss.index
+│   ├── docstore.json
+│   └── embedding-meta.json     # provider, model, dimensions, source
+└── user_<id>/gemini/           # Gemini index
+    ├── faiss.index
+    ├── docstore.json
+    └── embedding-meta.json
+```
 
-Backend/vectorstore/
-user_<id>/
-├── faiss.index
-├── docstore.json
-└── embedding-meta.json
-user_<id>/gemini/
-├── faiss.index
-├── docstore.json
-└── embedding-meta.json
+This gives:
 
-This provides:
+- User-level isolation
+- Provider-level isolation
+- Protection against provider/model/dimension mismatches (checked on every load)
 
-* User-level isolation
-* Provider-level isolation
-* Protection against embedding-dimension/provider mismatches
-* Independent Ollama and Gemini indexes
+### Rebuilding from saved embeddings
 
-The vector store can be rebuilt from document data stored in MongoDB.
+Every chunk's embedding is saved in MongoDB, so a FAISS index can be rebuilt **without calling the embedding API**:
 
-Re-indexing uses an atomic rebuild process so an existing valid index is not replaced by a partially built index.
+- **Startup recovery:** on boot, each user's index for the active provider is checked (missing, corrupted, wrong provider, or chunk count different from MongoDB). Only broken or outdated indexes are rebuilt. This handles hosts like Render Free, whose disk is wiped on restart.
+- **Manual re-index:** Settings → Document Index → Re-index documents (`POST /api/pdf/reindex`).
+- **Atomic rebuilds:** a new index is built in a temporary location, verified, and only then swapped in. A failed rebuild leaves the existing index untouched.
+- If some documents still have no saved embeddings (uploaded before this feature), an older index that includes them is kept rather than replaced, so they don't disappear from search.
 
-⸻
+### Embedding migration
 
-8. Authentication & Security
+`npm run migrate:embeddings` embeds documents that have no saved embeddings. `--dry-run` only reports what would be embedded: it makes no API calls and writes nothing. A real run requires `--yes`.
 
-Authentication uses:
+---
 
-JWT
-+
-Google OAuth
+## 8. Authentication & Security
 
-Protected API requests require an authenticated user.
+Authentication uses JWT plus Google sign-in. Google ID tokens are verified on the server against `GOOGLE_CLIENT_ID`.
 
-Document and chat operations are scoped to the authenticated user’s ID.
+Protected API requests require a valid JWT. Document and chat operations are scoped to the authenticated user's ID, and document ownership is checked before:
 
-The backend verifies document ownership before allowing operations such as:
+- Document viewing and download
+- Document-specific chat
+- Document deletion
+- Chat history access
 
-* Document retrieval
-* Document-specific chat
-* File access
-* Chat history access
-* Document deletion
+Other measures:
 
-Sensitive configuration such as:
+- CORS restricted to known frontend origins.
+- Embedding error messages are scrubbed of API keys, `JWT_SECRET` and the MongoDB URI before being logged or saved.
+- Sensitive configuration (`MONGODB_URI`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`) comes from environment variables and is never sent to the frontend.
 
-MONGODB_URI
-JWT_SECRET
-GOOGLE_CLIENT_SECRET
-GEMINI_API_KEY
+---
 
-is stored through environment variables and is not exposed to the frontend.
+## 9. Image Understanding
 
-⸻
-
-9. Image Understanding
-
-DocuMind AI also supports image-based conversations.
-
-Image
+```text
+Image (+ optional question)
   │
   ▼
-Frontend
+Backend /api/chat/ask-image
+  │
+  ├── no documents selected ──► Vision model only (no RAG)
+  │
+  └── documents selected ─────► Same retrieval as text chat,
+                                relevant chunks added to the prompt
   │
   ▼
-Backend /ask-image
-  │
-  ▼
-Vision Model
-(LLaVA)
-  │
-  ▼
-Image Understanding
+Ollama vision model (LLaVA)
   │
   ▼
 Response
+```
 
-Images can be combined with user text.
+With "All Documents" (no explicit selection), images are answered without document context. This prevents unrelated document text from being mixed into an image question.
 
-Image-only requests are handled separately from the document RAG pipeline unless document context is explicitly requested.
+---
 
-⸻
+## 10. Streaming Responses
 
-10. Streaming Responses
+Text responses are delivered using Server-Sent Events (SSE):
 
-Text responses are delivered using Server-Sent Events (SSE).
+```text
+User ──► Backend ──► RAG Retrieval ──► AI Generation
+                                           │
+                                           ├── token ──► Frontend
+                                           ├── token ──► Frontend
+                                           │
+                                           └── done + sources ──► Frontend
+```
 
-User
- │
- ▼
-Backend
- │
- ▼
-RAG Retrieval
- │
- ▼
-AI Generation
- │
- ├── token ──► Frontend
- ├── token ──► Frontend
- ├── token ──► Frontend
- │
- └── sources ─► Frontend
+The `CHUNKS_USED` marker line is held back and never streamed. Sources are sent as structured data in the final event and shown as clickable citations that open the document at the cited page.
 
-This allows the UI to display the response progressively instead of waiting for the complete AI response.
+---
 
-Sources are sent as structured data and displayed as clickable citations.
+## 11. Database Architecture
 
-⸻
-
-11. Database Architecture
-
-MongoDB stores persistent application data.
-
+```text
 MongoDB
 │
-├── Users
-│   ├── authentication data
-│   └── account information
+├── users     authentication data, profile
 │
-├── PDFs
-│   ├── file metadata
-│   ├── extracted text
-│   ├── page information
-│   └── ownership
+├── pdfs      file metadata, extracted text, per-page text,
+│             embedding status (pending / ready / failed), ownership
 │
-└── Chats
-    ├── messages
-    ├── document scope
-    ├── sources
-    └── image metadata
+├── chunks    chunk text, metadata (pdfId, page, chunkIndex),
+│             embedding vector, provider + model
+│
+└── chats     question, answer, document scope, sources, image metadata
+```
 
-MongoDB stores extracted document content so the vector index can be rebuilt when necessary.
+Because extracted text **and** embeddings are stored in MongoDB, FAISS indexes are a rebuildable cache, not the source of truth.
 
-⸻
+---
 
-12. Deployment Architecture
+## 12. Deployment Architecture
 
+```text
                  Internet
                     │
                     ▼
@@ -443,81 +432,77 @@ MongoDB stores extracted document content so the vector index can be rebuilt whe
                    ▼
         ┌─────────────────────┐
         │       Render        │
-        │ Node + Express API  │
-        └───────┬─────┬───────┘
-                │     │
-                │     └──────────────► Gemini API
-                │
-                ▼
+        │ Node + Express API  │──────► Gemini API (text, embeddings)
+        └──────────┬──────────┘──────► Groq API (text fallback)
+                   │
+                   ▼
         ┌─────────────────────┐
-        │       MongoDB       │
-        │ Persistent Database │
+        │    MongoDB Atlas    │
         └─────────────────────┘
+```
 
-Production
+Recommended backend settings on a host without Ollama: `AI_SKIP_OLLAMA=true`, `AI_EMBEDDING_PROVIDER=gemini`, `GEMINI_API_KEY`, and `GROQ_API_KEY` for the chat fallback. Image chat is unavailable without Ollama.
 
-* Frontend → Vercel
-* Backend → Render
-* Database → MongoDB
-* AI → Gemini
-* Authentication → JWT + Google OAuth
+**Local development:**
 
-Local Development
-
-React/Vite
+```text
+React/Vite (:3000)
     │
     ▼
-Node/Express
+Node/Express (:5001)
     │
-    ├── MongoDB
+    ├── MongoDB (use a separate dev database)
     │
-    └── Ollama
+    └── Ollama (:11434)
           ├── llama3.2
           ├── nomic-embed-text
-          └── llava
+          └── llava:7b
+```
 
-⸻
+---
 
-13. Storage Consideration
+## 13. Storage Consideration
 
-The current portfolio deployment uses Render’s free service.
+The current portfolio deployment uses Render's free service, whose filesystem is ephemeral.
 
-The application stores uploaded files on the backend filesystem, while extracted document content is also stored in MongoDB.
+- **FAISS indexes** are lost on restart but rebuilt automatically from embeddings saved in MongoDB.
+- **Uploaded original files** are lost on restart and are **not** recoverable, so viewing and downloading old documents can fail. Search and chat keep working because they use MongoDB data.
 
-Because the free Render filesystem is ephemeral, uploaded files may disappear after service restarts or redeployments.
+A future production setup would store original files in object storage:
 
-The application can still rebuild the RAG index from MongoDB-stored extracted content, but direct file viewing/downloading may require persistent object storage.
-
-A future production architecture can use:
-
-Frontend
-   │
+```text
 Backend
    │
-   ├── MongoDB ─────── Metadata + extracted content
+   ├── MongoDB ─────── metadata, text, chunks, embeddings
    │
-   └── Object Storage ─ Original files
+   └── Object Storage ─ original files
+```
 
-Possible future storage solutions include S3-compatible object storage or managed cloud storage.
+---
 
-⸻
+## 14. Known Limitations
 
-14. Design Principles
+- **Gemini region restrictions:** Gemini may reject requests from some server regions (`400 FAILED_PRECONDITION`). Chat falls back to Groq, but **Gemini embeddings have no fallback**, so uploads fail while `AI_EMBEDDING_PROVIDER=gemini` on such a host.
+- **Relative relevance only:** without `RAG_MAX_L2_DISTANCE`, off-topic questions still retrieve the closest chunks. Grounding is left to the prompt, and citations to the `CHUNKS_USED` marker.
+- **Image chat** requires Ollama.
 
-The architecture is designed around:
+---
 
-* Modularity — AI providers and embeddings are isolated behind services.
-* User isolation — Documents and vector stores are scoped per user.
-* Provider flexibility — Local Ollama and cloud Gemini can be switched through configuration.
-* Grounded generation — AI answers are based on retrieved document context.
-* Source traceability — Retrieved chunks retain document and page metadata.
-* Fault tolerance — Provider fallback and atomic vector-store rebuilds reduce failure impact.
-* Scalability — AI, database, vector search and storage layers can be replaced or scaled independently.
+## 15. Design Principles
 
-⸻
+- **Modularity:** AI providers and embeddings are isolated behind services.
+- **User isolation:** documents and vector stores are scoped per user.
+- **Provider flexibility:** local Ollama and cloud Gemini are switched through configuration.
+- **Grounded generation:** answers are based on retrieved document context.
+- **Source traceability:** chunks keep document and page metadata; citations reflect the chunks the model reports using.
+- **Fault tolerance:** provider fallback, saved embeddings, startup recovery and atomic rebuilds reduce the impact of failures.
+- **Testability:** provider clients and embeddings can be swapped for fakes, so tests run offline.
 
-15. Overall Data Flow
+---
 
+## 16. Overall Data Flow
+
+```text
                          ┌──────────────┐
                          │     User     │
                          └──────┬───────┘
@@ -541,23 +526,15 @@ The architecture is designed around:
              │             Extraction        Retrieval
              │                 │                 │
              │                 ▼                 ▼
-             │              Chunks           FAISS Search
+             │          Chunks + Embeddings  FAISS Search
              │                 │                 │
              │                 ▼                 ▼
-             │             Embeddings         Context
-             │                 │                 │
-             │                 ▼                 ▼
-             │              FAISS           AI Provider
+             │         MongoDB + FAISS        Context
              │                                   │
-             │                          ┌────────┴────────┐
-             │                          │                 │
-             │                       Ollama            Gemini
-             │
+             │                                   ▼
+             │                         Ollama → Gemini → Groq
              ▼
-          MongoDB
-             │
-             ├── Users
-             ├── Documents
-             └── Chats
+          MongoDB (users, pdfs, chunks, chats)
+```
 
-This architecture keeps the application layer, RAG layer, AI provider layer, authentication layer, and persistence layer separated, making DocuMind AI easier to maintain, test, and extend.
+This architecture keeps the application, RAG, AI provider, authentication and persistence layers separate, making DocuMind AI easier to maintain, test and extend.

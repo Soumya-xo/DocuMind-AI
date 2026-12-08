@@ -8,8 +8,10 @@ import Groq from "groq-sdk";
 // failures (Ollama unreachable, timed out, or returning a server error).
 // Groq is a further, LAST-RESORT fallback used only when both the Gemini
 // primary and Gemini fallback models fail with a temporary error (5xx,
-// UNAVAILABLE, or 429/RESOURCE_EXHAUSTED quota exceeded) — see
-// generateWithGemini/streamWithGemini below.
+// UNAVAILABLE, or 429/RESOURCE_EXHAUSTED quota exceeded), or immediately
+// when Gemini rejects the server's location (400 FAILED_PRECONDITION "User
+// location is not supported") — see generateWithGemini/streamWithGemini
+// below. AI_SKIP_OLLAMA=true starts the chain at Gemini instead of Ollama.
 //
 // This module is the single place that decides "which LLM answers this
 // prompt" for text chat. ragService.js builds prompts/RAG context and calls
@@ -61,12 +63,36 @@ const GEMINI_RETRY_BASE_DELAY_MS = 1000;
 // to use Gemini exclusively.
 const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
+// AI_SKIP_OLLAMA=true makes TEXT generation (chat answers) start at Gemini
+// instead of first trying Ollama — for hosts that can never reach Ollama
+// (e.g. Render: Ollama only runs on a developer machine, so every request
+// would otherwise first wait for a refused connection). Unset or any other
+// value keeps the existing behavior (Ollama first). Read on every call.
+// Does NOT affect embeddings (AI_EMBEDDING_PROVIDER) or image chat
+// (visionService.js), which keep their own provider configuration.
+const isOllamaSkipped = () =>
+  /^(1|true|yes)$/i.test((process.env.AI_SKIP_OLLAMA || "").trim());
+
+// Test-only seams: substitute fake provider clients and remove retry delays,
+// so the fallback chain can be tested offline and deterministically.
+// Never set outside tests.
+let testOverrides = {};
+
+export const setAIProviderOverridesForTesting = (overrides) => {
+  testOverrides = overrides || {};
+};
+
+const geminiRetryBaseDelayMs = () =>
+  testOverrides.retryBaseDelayMs ?? GEMINI_RETRY_BASE_DELAY_MS;
+
 const getOllamaLLM = () =>
-  new ChatOllama({
-    model: OLLAMA_MODEL,
-    baseUrl: OLLAMA_BASE_URL,
-    temperature: 0.2,
-  });
+  testOverrides.ollamaFactory
+    ? testOverrides.ollamaFactory()
+    : new ChatOllama({
+        model: OLLAMA_MODEL,
+        baseUrl: OLLAMA_BASE_URL,
+        temperature: 0.2,
+      });
 
 let geminiClient = null;
 
@@ -74,6 +100,8 @@ let geminiClient = null;
 // failed) so a missing GEMINI_API_KEY never matters on the normal,
 // Ollama-available path.
 const getGeminiClient = () => {
+  if (testOverrides.geminiClient) return testOverrides.geminiClient;
+
   const apiKey = process.env.GEMINI_API_KEY;
 
   if (!apiKey) {
@@ -97,6 +125,8 @@ let groqClient = null;
 // a temporary error) so a missing GROQ_API_KEY never matters unless this
 // last-resort fallback is actually needed.
 const getGroqClient = () => {
+  if (testOverrides.groqClient) return testOverrides.groqClient;
+
   const apiKey = process.env.GROQ_API_KEY;
 
   if (!apiKey) {
@@ -206,6 +236,47 @@ const isRetryableGeminiError = (err) => {
   return false;
 };
 
+// Gemini rejects requests from regions where its API isn't offered with
+// HTTP 400 FAILED_PRECONDITION "User location is not supported for the API
+// use." (e.g. depending on where the hosting server runs). That isn't
+// temporary — retrying, or trying the other Gemini model, can't help from
+// the same region — but it isn't a problem with our request or key either,
+// so it's exactly the case the Groq fallback is for.
+//
+// Matched NARROWLY: HTTP 400 AND "FAILED_PRECONDITION" AND the location
+// message must all be present. Every other 400 (malformed request), 401/403
+// (invalid or restricted key) and 404 (unknown model) still fails
+// immediately, with no fallback, exactly as before.
+const isGeminiLocationUnsupportedError = (err) => {
+  if (!err) return false;
+
+  const message = err.message || "";
+  const is400 =
+    err.status === 400 ||
+    (typeof err.status !== "number" && /"code"\s*:\s*400\b/.test(message));
+
+  return (
+    is400 &&
+    /FAILED_PRECONDITION/.test(message) &&
+    /User location is not supported/i.test(message)
+  );
+};
+
+// Errors after which the Gemini chain may hand over to Groq.
+const shouldFallBackToGroq = (err) =>
+  isRetryableGeminiError(err) || isGeminiLocationUnsupportedError(err);
+
+const logGroqHandover = (err) => {
+  if (isGeminiLocationUnsupportedError(err)) {
+    console.warn(
+      "[aiProvider] Gemini rejected this server's location (400 FAILED_PRECONDITION: user location not supported)",
+    );
+  } else {
+    console.warn(`[aiProvider] Gemini fallback failed with ${err.status || err.name}`);
+  }
+  console.warn("[aiProvider] Falling back to Groq");
+};
+
 const withTimeout = (promise, ms, label) => {
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -269,19 +340,20 @@ async function callGroqModel(prompt) {
 
 /**
  * Generate a complete response, preferring the primary Gemini model
- * (GEMINI_MODEL) and falling through a bounded chain of resilience steps
- * for temporary errors only (503/UNAVAILABLE or 429/RESOURCE_EXHAUSTED
- * quota exceeded):
+ * (GEMINI_MODEL) and falling through a bounded chain of resilience steps:
  *
- *   1. Retry the primary model with bounded exponential backoff + jitter,
- *      up to GEMINI_MAX_ATTEMPTS attempts total.
- *   2. If still failing with a retryable error, try GEMINI_FALLBACK_MODEL
- *      once.
- *   3. If the Gemini fallback ALSO fails with a retryable error, try Groq
- *      (GROQ_MODEL) once as the final emergency fallback.
+ *   1. Temporary errors (5xx/UNAVAILABLE, 429/RESOURCE_EXHAUSTED): retry the
+ *      primary model with bounded exponential backoff + jitter, up to
+ *      GEMINI_MAX_ATTEMPTS attempts total; then try GEMINI_FALLBACK_MODEL
+ *      once; if that ALSO fails with a temporary (or location) error, try
+ *      Groq (GROQ_MODEL) once as the final emergency fallback.
+ *   2. Location not supported (400 FAILED_PRECONDITION, see
+ *      isGeminiLocationUnsupportedError): no Gemini retries and no Gemini
+ *      fallback model (neither can work from this region) — straight to
+ *      Groq.
  *
- * A non-retryable error (bad API key, bad model, 4xx, ...) at any step is
- * thrown immediately — no further retry and no fallback to the next step.
+ * Any other error (invalid key, malformed request, unknown model, other
+ * 4xx, ...) at any step is thrown immediately — no retry and no fallback.
  */
 async function generateWithGemini(prompt) {
   let lastErr;
@@ -292,16 +364,27 @@ async function generateWithGemini(prompt) {
     } catch (err) {
       lastErr = err;
 
-      if (!isRetryableGeminiError(err) || attempt === GEMINI_MAX_ATTEMPTS) {
+      if (
+        isGeminiLocationUnsupportedError(err) ||
+        !isRetryableGeminiError(err) ||
+        attempt === GEMINI_MAX_ATTEMPTS
+      ) {
         break;
       }
 
-      const delay = withJitter(GEMINI_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
+      const delay = withJitter(geminiRetryBaseDelayMs() * 2 ** (attempt - 1));
       console.warn(
         `[aiProvider] Gemini primary attempt ${attempt} failed with ${err.status || err.name}, retrying in ~${delay}ms...`,
       );
       await sleep(delay);
     }
+  }
+
+  if (isGeminiLocationUnsupportedError(lastErr)) {
+    logGroqHandover(lastErr);
+    const text = await callGroqModel(prompt);
+    console.warn("[aiProvider] Groq succeeded");
+    return text;
   }
 
   if (!isRetryableGeminiError(lastErr)) {
@@ -317,14 +400,11 @@ async function generateWithGemini(prompt) {
     console.warn("[aiProvider] Gemini fallback succeeded");
     return text;
   } catch (fallbackErr) {
-    if (!isRetryableGeminiError(fallbackErr)) {
+    if (!shouldFallBackToGroq(fallbackErr)) {
       throw fallbackErr;
     }
 
-    console.warn(
-      `[aiProvider] Gemini fallback failed with ${fallbackErr.status || fallbackErr.name}`,
-    );
-    console.warn("[aiProvider] Falling back to Groq");
+    logGroqHandover(fallbackErr);
 
     const text = await callGroqModel(prompt);
 
@@ -371,20 +451,20 @@ async function* streamGroqModel(prompt) {
 
 /**
  * Stream a response, preferring the primary Gemini model (GEMINI_MODEL) and
- * falling through a bounded chain of resilience steps for temporary errors
- * only (503/UNAVAILABLE or 429/RESOURCE_EXHAUSTED quota exceeded):
+ * falling through the same bounded chain as generateWithGemini:
  *
- *   1. If opening the stream / getting its first chunk fails with a
- *      retryable error, retry the primary model with bounded exponential
- *      backoff + jitter, up to GEMINI_MAX_ATTEMPTS attempts total.
- *   2. If still failing with a retryable error, try GEMINI_FALLBACK_MODEL
- *      once.
- *   3. If the Gemini fallback ALSO fails (before producing output) with a
- *      retryable error, try Groq (GROQ_MODEL) once as the final emergency
- *      fallback.
+ *   1. Temporary errors (5xx/UNAVAILABLE, 429/RESOURCE_EXHAUSTED) while
+ *      opening the stream / getting its first chunk: retry the primary model
+ *      with bounded exponential backoff + jitter, up to GEMINI_MAX_ATTEMPTS
+ *      attempts total; then try GEMINI_FALLBACK_MODEL once; if that ALSO
+ *      fails (before producing output) with a temporary or location error,
+ *      try Groq (GROQ_MODEL) once as the final emergency fallback.
+ *   2. Location not supported (400 FAILED_PRECONDITION, see
+ *      isGeminiLocationUnsupportedError): straight to Groq — no Gemini
+ *      retries and no Gemini fallback model.
  *
- * A non-retryable error (bad API key, bad model, 4xx, ...) at any step is
- * thrown immediately — no further retry and no fallback to the next step.
+ * Any other error (invalid key, malformed request, unknown model, other
+ * 4xx, ...) at any step is thrown immediately — no retry and no fallback.
  *
  * Critically, this retry/fallback logic only ever applies BEFORE any output
  * has been produced. As soon as a model (primary, Gemini fallback, or Groq)
@@ -406,11 +486,15 @@ async function* streamWithGemini(prompt) {
     } catch (err) {
       lastErr = err;
 
-      if (!isRetryableGeminiError(err) || attempt === GEMINI_MAX_ATTEMPTS) {
+      if (
+        isGeminiLocationUnsupportedError(err) ||
+        !isRetryableGeminiError(err) ||
+        attempt === GEMINI_MAX_ATTEMPTS
+      ) {
         break;
       }
 
-      const delay = withJitter(GEMINI_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1));
+      const delay = withJitter(geminiRetryBaseDelayMs() * 2 ** (attempt - 1));
       console.warn(
         `[aiProvider] Gemini primary attempt ${attempt} failed with ${err.status || err.name}, retrying in ~${delay}ms...`,
       );
@@ -424,6 +508,12 @@ async function* streamWithGemini(prompt) {
     for await (const text of { [Symbol.asyncIterator]: () => iterator }) {
       yield text;
     }
+    return;
+  }
+
+  if (isGeminiLocationUnsupportedError(lastErr)) {
+    logGroqHandover(lastErr);
+    yield* streamGroqCommitted(prompt);
     return;
   }
 
@@ -441,24 +531,12 @@ async function* streamWithGemini(prompt) {
   try {
     fallbackFirst = await fallbackIterator.next();
   } catch (fallbackErr) {
-    if (!isRetryableGeminiError(fallbackErr)) {
+    if (!shouldFallBackToGroq(fallbackErr)) {
       throw fallbackErr;
     }
 
-    console.warn(
-      `[aiProvider] Gemini fallback failed with ${fallbackErr.status || fallbackErr.name}`,
-    );
-    console.warn("[aiProvider] Falling back to Groq");
-
-    const groqIterator = streamGroqModel(prompt)[Symbol.asyncIterator]();
-    const groqFirst = await groqIterator.next();
-
-    console.warn("[aiProvider] Groq succeeded");
-
-    if (!groqFirst.done) yield groqFirst.value;
-    for await (const text of { [Symbol.asyncIterator]: () => groqIterator }) {
-      yield text;
-    }
+    logGroqHandover(fallbackErr);
+    yield* streamGroqCommitted(prompt);
     return;
   }
 
@@ -470,16 +548,64 @@ async function* streamWithGemini(prompt) {
   }
 }
 
+// Streams the whole response from Groq (the last step — nothing after it).
+async function* streamGroqCommitted(prompt) {
+  const groqIterator = streamGroqModel(prompt)[Symbol.asyncIterator]();
+  const groqFirst = await groqIterator.next();
+
+  console.warn("[aiProvider] Groq succeeded");
+
+  if (!groqFirst.done) yield groqFirst.value;
+  for await (const text of { [Symbol.asyncIterator]: () => groqIterator }) {
+    yield text;
+  }
+}
+
+// The cloud part of the chain (Gemini → Gemini fallback → Groq), used after
+// an Ollama provider failure or directly when AI_SKIP_OLLAMA is set. Any
+// failure becomes a generic, user-safe AIProviderError; the real cause is
+// logged.
+async function generateWithCloudProviders(prompt) {
+  try {
+    const text = await generateWithGemini(prompt);
+    return { text: text.trim(), provider: "gemini" };
+  } catch (geminiErr) {
+    console.error(
+      `❌ [aiProvider] Gemini fallback also failed: ${geminiErr.name}: ${geminiErr.message}`,
+    );
+    throw new AIProviderError(
+      "The AI service is temporarily unavailable. Please try again in a moment.",
+    );
+  }
+}
+
+async function* streamWithCloudProviders(prompt) {
+  try {
+    for await (const text of streamWithGemini(prompt)) {
+      if (text) yield text;
+    }
+  } catch (geminiErr) {
+    console.error(
+      `❌ [aiProvider] Gemini streaming fallback also failed: ${geminiErr.name}: ${geminiErr.message}`,
+    );
+    throw new AIProviderError(
+      "The AI service is temporarily unavailable. Please try again in a moment.",
+    );
+  }
+}
+
 /**
- * Generate a complete text response for `prompt`. Tries Ollama first;
- * falls back to Gemini only on a provider-level Ollama failure (see
- * isOllamaProviderError). Any other error (e.g. a bug upstream in prompt
- * construction) propagates unchanged — it is never silently retried on a
- * different provider.
+ * Generate a complete text response for `prompt`. Tries Ollama first
+ * (unless AI_SKIP_OLLAMA is set); falls back to the Gemini chain only on a
+ * provider-level Ollama failure (see isOllamaProviderError). Any other
+ * error (e.g. a bug upstream in prompt construction) propagates unchanged —
+ * it is never silently retried on a different provider.
  *
  * Returns { text, provider: "ollama" | "gemini" }.
  */
 export async function generateText(prompt) {
+  if (isOllamaSkipped()) return generateWithCloudProviders(prompt);
+
   try {
     const llm = getOllamaLLM();
     const response = await withTimeout(
@@ -496,25 +622,16 @@ export async function generateText(prompt) {
       `⚠️ [aiProvider] Ollama unavailable (${err.name}: ${err.message}) — falling back to Gemini.`,
     );
 
-    try {
-      const text = await generateWithGemini(prompt);
-      return { text: text.trim(), provider: "gemini" };
-    } catch (geminiErr) {
-      console.error(
-        `❌ [aiProvider] Gemini fallback also failed: ${geminiErr.name}: ${geminiErr.message}`,
-      );
-      throw new AIProviderError(
-        "The AI service is temporarily unavailable. Please try again in a moment.",
-      );
-    }
+    return generateWithCloudProviders(prompt);
   }
 }
 
 /**
  * Stream a text response for `prompt` as an async generator of string
- * chunks. Tries Ollama first. If Ollama fails before producing even its
- * first chunk (provider-level failure only), falls back to streaming from
- * Gemini instead — the caller sees one continuous stream either way.
+ * chunks. Tries Ollama first (unless AI_SKIP_OLLAMA is set). If Ollama
+ * fails before producing even its first chunk (provider-level failure
+ * only), falls back to streaming from the Gemini chain instead — the
+ * caller sees one continuous stream either way.
  *
  * Once Ollama has successfully produced its first chunk, this commits to
  * Ollama for the rest of the response: a failure partway through a
@@ -523,6 +640,11 @@ export async function generateText(prompt) {
  * would duplicate or corrupt what the user has already seen.
  */
 export async function* streamText(prompt) {
+  if (isOllamaSkipped()) {
+    yield* streamWithCloudProviders(prompt);
+    return;
+  }
+
   let iterator = null;
   let firstChunkText = "";
 
@@ -554,18 +676,7 @@ export async function* streamText(prompt) {
       `⚠️ [aiProvider] Ollama unavailable before producing any output (${err.name}: ${err.message}) — falling back to Gemini streaming.`,
     );
 
-    try {
-      for await (const text of streamWithGemini(prompt)) {
-        if (text) yield text;
-      }
-    } catch (geminiErr) {
-      console.error(
-        `❌ [aiProvider] Gemini streaming fallback also failed: ${geminiErr.name}: ${geminiErr.message}`,
-      );
-      throw new AIProviderError(
-        "The AI service is temporarily unavailable. Please try again in a moment.",
-      );
-    }
+    yield* streamWithCloudProviders(prompt);
     return;
   }
 
